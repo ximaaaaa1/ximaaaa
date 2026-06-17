@@ -59,7 +59,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-17-18"
+APP_VERSION = "revival-detector-fix-2026-06-17-19"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -637,41 +637,36 @@ class RevivalDetectorBot:
             self._ensure_user_settings(user.id)
             self._save_state()
 
-        sample = next(
-            (token for token in self.monitored_tokens.values() if token.get('chart_image_url')),
-            None
-        )
-        if not sample:
-            test_ohlcv = [
-                {'open': 0.000052, 'high': 0.000060, 'low': 0.000041, 'close': 0.000044, 'volume': 18000},
-                {'open': 0.000044, 'high': 0.000047, 'low': 0.000028, 'close': 0.000031, 'volume': 22000},
-                {'open': 0.000031, 'high': 0.000034, 'low': 0.000017, 'close': 0.000018, 'volume': 26000},
-                {'open': 0.000018, 'high': 0.000020, 'low': 0.000010, 'close': 0.000011, 'volume': 14000},
-                {'open': 0.000011, 'high': 0.000015, 'low': 0.000010, 'close': 0.000013, 'volume': 30000},
-                {'open': 0.000013, 'high': 0.000021, 'low': 0.000012, 'close': 0.000017, 'volume': 47000},
-                {'open': 0.000017, 'high': 0.000029, 'low': 0.000015, 'close': 0.000026, 'volume': 68000},
-            ]
-            sample = {
-                'address': 'So11111111111111111111111111111111111111112',
-                'name': 'Test Revival',
-                'symbol': 'TEST',
-                'price': 0.00001234,
-                'volume_24h': 125000,
-                'liquidity': 18000,
-                'buys_24h': 520,
-                'sells_24h': 310,
-                'ath_available': True,
-                'ath_market_cap': 250000,
-                'drop_from_ath': 76.4,
-                'revival_score': 88,
-                'signal_reasons': ['test alert', 'ATH filter passed', 'buyers stronger than sellers'],
-                'chart_ohlcv': test_ohlcv,
-                'chart_image_url': self.api_client._build_quickchart_url(
-                    {'symbol': 'TEST'},
-                    [item['close'] for item in test_ohlcv]
-                ),
-                'url': 'https://dexscreener.com/solana/So11111111111111111111111111111111111111112'
-            }
+        test_ohlcv = [
+            {'open': 0.000052, 'high': 0.000060, 'low': 0.000041, 'close': 0.000044, 'volume': 18000},
+            {'open': 0.000044, 'high': 0.000047, 'low': 0.000028, 'close': 0.000031, 'volume': 22000},
+            {'open': 0.000031, 'high': 0.000034, 'low': 0.000017, 'close': 0.000018, 'volume': 26000},
+            {'open': 0.000018, 'high': 0.000020, 'low': 0.000010, 'close': 0.000011, 'volume': 14000},
+            {'open': 0.000011, 'high': 0.000015, 'low': 0.000010, 'close': 0.000013, 'volume': 30000},
+            {'open': 0.000013, 'high': 0.000021, 'low': 0.000012, 'close': 0.000017, 'volume': 47000},
+            {'open': 0.000017, 'high': 0.000029, 'low': 0.000015, 'close': 0.000026, 'volume': 68000},
+            {'open': 0.000026, 'high': 0.000034, 'low': 0.000023, 'close': 0.000031, 'volume': 81000},
+            {'open': 0.000031, 'high': 0.000038, 'low': 0.000027, 'close': 0.000029, 'volume': 62000},
+            {'open': 0.000029, 'high': 0.000041, 'low': 0.000028, 'close': 0.000039, 'volume': 94000},
+        ]
+        sample = {
+            'address': 'test-candlestick-chart',
+            'name': 'Test Revival',
+            'symbol': 'TEST',
+            'price': 0.000039,
+            'volume_24h': 125000,
+            'liquidity': 18000,
+            'buys_24h': 520,
+            'sells_24h': 310,
+            'ath_available': True,
+            'ath_market_cap': 250000,
+            'drop_from_ath': 76.4,
+            'revival_score': 88,
+            'signal_reasons': ['test alert', 'candlestick chart', 'buyers stronger than sellers'],
+            'chart_ohlcv': test_ohlcv,
+            'chart_image_url': None,
+            'url': 'https://dexscreener.com/solana/So11111111111111111111111111111111111111112'
+        }
 
         await self._send_candidate_alert(self.app, sample.get('address', 'test'), sample, force=True)
         await self._send_text(update, context, "Test alert sent.")
