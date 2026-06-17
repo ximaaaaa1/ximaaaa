@@ -8,6 +8,8 @@ import os
 import asyncio
 import logging
 import time
+import json
+import urllib.parse
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +28,7 @@ from telegram.ext import (
 )
 
 from api_client import APIClient
+from chart_renderer import render_candlestick_chart
 from storage import StateStorage
 
 # Load environment variables
@@ -56,7 +59,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-17-16"
+APP_VERSION = "revival-detector-fix-2026-06-17-18"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -277,6 +280,8 @@ class RevivalDetectorBot:
             ) as response:
                 if response.status != 200:
                     logger.error("Chart image download failed for %s: %s", address, response.status)
+                    if "quickchart.io/chart" in url:
+                        return await self._download_quickchart_via_post(address, url, chart_path)
                     return None
 
                 content_type = response.headers.get("Content-Type", "")
@@ -292,7 +297,52 @@ class RevivalDetectorBot:
                 return chart_path
         except Exception as exc:
             logger.error("Chart image download error for %s: %s", address, exc)
+            if "quickchart.io/chart" in url:
+                return await self._download_quickchart_via_post(address, url, chart_path)
             return None
+
+    async def _download_quickchart_via_post(self, address: str, url: str, chart_path: Path):
+        try:
+            parsed = urllib.parse.urlparse(url)
+            params = urllib.parse.parse_qs(parsed.query)
+            encoded_config = (params.get("c") or [""])[0]
+            if not encoded_config:
+                return None
+
+            config = json.loads(urllib.parse.unquote(encoded_config))
+            payload = {
+                "chart": config,
+                "width": 900,
+                "height": 500,
+                "backgroundColor": "white",
+                "format": "png"
+            }
+            async with self.api_client.session.post(
+                "https://quickchart.io/chart",
+                json=payload,
+                headers={**self.api_client.headers, "Content-Type": "application/json"},
+                timeout=self.api_client.session_timeout
+            ) as response:
+                if response.status != 200:
+                    logger.error("QuickChart POST failed for %s: %s", address, response.status)
+                    return None
+                data = await response.read()
+                if not data or len(data) < 500:
+                    logger.error("QuickChart POST returned empty/small payload for %s", address)
+                    return None
+                chart_path.write_bytes(data)
+                return chart_path
+        except Exception as exc:
+            logger.error("QuickChart POST error for %s: %s", address, exc)
+            return None
+
+    def _render_local_candlestick_chart(self, address: str, token: Dict):
+        ohlcv = token.get('chart_ohlcv') or []
+        if not ohlcv:
+            return None
+        safe_address = ''.join(ch for ch in address if ch.isalnum())[:48] or "chart"
+        output_path = CHART_DIR / f"{safe_address}_candles.png"
+        return render_candlestick_chart(token, ohlcv, str(output_path))
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send welcome message with main menu"""
@@ -592,6 +642,15 @@ class RevivalDetectorBot:
             None
         )
         if not sample:
+            test_ohlcv = [
+                {'open': 0.000052, 'high': 0.000060, 'low': 0.000041, 'close': 0.000044, 'volume': 18000},
+                {'open': 0.000044, 'high': 0.000047, 'low': 0.000028, 'close': 0.000031, 'volume': 22000},
+                {'open': 0.000031, 'high': 0.000034, 'low': 0.000017, 'close': 0.000018, 'volume': 26000},
+                {'open': 0.000018, 'high': 0.000020, 'low': 0.000010, 'close': 0.000011, 'volume': 14000},
+                {'open': 0.000011, 'high': 0.000015, 'low': 0.000010, 'close': 0.000013, 'volume': 30000},
+                {'open': 0.000013, 'high': 0.000021, 'low': 0.000012, 'close': 0.000017, 'volume': 47000},
+                {'open': 0.000017, 'high': 0.000029, 'low': 0.000015, 'close': 0.000026, 'volume': 68000},
+            ]
             sample = {
                 'address': 'So11111111111111111111111111111111111111112',
                 'name': 'Test Revival',
@@ -606,9 +665,10 @@ class RevivalDetectorBot:
                 'drop_from_ath': 76.4,
                 'revival_score': 88,
                 'signal_reasons': ['test alert', 'ATH filter passed', 'buyers stronger than sellers'],
+                'chart_ohlcv': test_ohlcv,
                 'chart_image_url': self.api_client._build_quickchart_url(
                     {'symbol': 'TEST'},
-                    [0.000052, 0.000044, 0.000031, 0.000018, 0.000011, 0.000013, 0.000017]
+                    [item['close'] for item in test_ohlcv]
                 ),
                 'url': 'https://dexscreener.com/solana/So11111111111111111111111111111111111111112'
             }
@@ -1091,28 +1151,26 @@ class RevivalDetectorBot:
             if not settings.get('notification_enabled', True):
                 continue
             try:
-                if photo_url:
-                    try:
-                        await app.bot.send_photo(
-                            chat_id=user_id,
-                            photo=photo_url,
-                            caption=caption,
-                            reply_markup=keyboard
-                        )
-                    except Exception as photo_url_error:
-                        logger.error(f"Telegram could not fetch chart URL for {address}: {photo_url_error}")
+                chart_path = self._render_local_candlestick_chart(address, token)
+                if photo_url or chart_path:
+                    if not chart_path:
                         chart_path = await self._download_chart_image(address, photo_url)
-                        if not chart_path:
-                            token.pop('chart_image_url', None)
-                            try:
-                                token.update(await self.api_client.fetch_ath_data(token))
-                                self._save_state()
-                                photo_url = token.get('chart_image_url')
+                    if not chart_path:
+                        token.pop('chart_image_url', None)
+                        cache_key = token.get('pair_address') or token.get('address')
+                        if cache_key:
+                            self.api_client.ath_cache.pop(cache_key, None)
+                        try:
+                            token.update(await self.api_client.fetch_ath_data(token))
+                            self._save_state()
+                            photo_url = token.get('chart_image_url')
+                            chart_path = self._render_local_candlestick_chart(address, token)
+                            if not chart_path:
                                 chart_path = await self._download_chart_image(address, photo_url)
-                            except Exception as chart_refresh_error:
-                                logger.error(f"Chart refresh failed for {address}: {chart_refresh_error}")
-                        if not chart_path:
-                            raise
+                        except Exception as chart_refresh_error:
+                            logger.error(f"Chart refresh failed for {address}: {chart_refresh_error}")
+
+                    if chart_path:
                         with chart_path.open("rb") as chart_file:
                             await app.bot.send_photo(
                                 chat_id=user_id,
@@ -1120,6 +1178,13 @@ class RevivalDetectorBot:
                                 caption=caption,
                                 reply_markup=keyboard
                             )
+                    else:
+                        await app.bot.send_photo(
+                            chat_id=user_id,
+                            photo=photo_url,
+                            caption=caption,
+                            reply_markup=keyboard
+                        )
                 else:
                     await app.bot.send_message(
                         chat_id=user_id,

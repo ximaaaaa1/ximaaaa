@@ -455,7 +455,8 @@ class APIClient:
             if not highs:
                 continue
 
-            closes = [self._to_float(row[4], 0) for row in reversed(ohlcv[-80:]) if len(row) >= 5]
+            chart_ohlcv = self._normalize_ohlcv_rows(ohlcv[-120:])
+            closes = [item['close'] for item in chart_ohlcv if item.get('close', 0) > 0]
             closes = [price for price in closes if price > 0]
 
             ath_price = max(highs)
@@ -470,6 +471,7 @@ class APIClient:
                 'drop_from_ath': max(drop_from_ath, 0),
                 'ath_timeframe': timeframe,
                 'ath_points': len(ohlcv),
+                'chart_ohlcv': chart_ohlcv,
                 'chart_image_url': chart_image_url
             }
             break
@@ -509,7 +511,9 @@ class APIClient:
             removeLeadingNullValues: true
             removeEmptyBars: true
           ) {
+            o
             h
+            l
             c
             t
             s
@@ -519,6 +523,7 @@ class APIClient:
 
         all_highs = []
         chart_closes = []
+        chart_ohlcv = []
         points = 0
         used_resolution = None
         for resolution, start in [('60', now - 180 * 24 * 60 * 60), ('1D', 0)]:
@@ -538,16 +543,20 @@ class APIClient:
                 }
 
             bars = (data or {}).get('getTokenBars') or {}
+            opens = [self._to_float(value, 0) for value in bars.get('o') or []]
             highs = [self._to_float(value, 0) for value in bars.get('h') or []]
+            lows = [self._to_float(value, 0) for value in bars.get('l') or []]
             closes = [self._to_float(value, 0) for value in bars.get('c') or []]
+            volumes = []
+            times = bars.get('t') or []
             highs = [price for price in highs if price > 0]
-            closes = [price for price in closes if price > 0]
             if not highs:
                 continue
 
             all_highs.extend(highs)
             if not chart_closes:
-                chart_closes = closes[-120:]
+                chart_ohlcv = self._zip_ohlcv(opens, highs, lows, closes, volumes, times)[-120:]
+                chart_closes = [item['close'] for item in chart_ohlcv]
                 used_resolution = resolution
             points += len(highs)
 
@@ -570,8 +579,38 @@ class APIClient:
             'drop_from_ath': max(drop_from_ath, 0),
             'ath_timeframe': f'codex:{used_resolution or "mixed"}',
             'ath_points': points,
+            'chart_ohlcv': chart_ohlcv,
             'chart_image_url': chart_image_url
         }
+
+    def _normalize_ohlcv_rows(self, rows: List[List[float]]) -> List[Dict]:
+        result = []
+        for row in reversed(rows):
+            if len(row) < 5:
+                continue
+            result.append({
+                'time': row[0],
+                'open': self._to_float(row[1], 0),
+                'high': self._to_float(row[2], 0),
+                'low': self._to_float(row[3], 0),
+                'close': self._to_float(row[4], 0),
+                'volume': self._to_float(row[5], 0) if len(row) > 5 else 0,
+            })
+        return result
+
+    def _zip_ohlcv(self, opens, highs, lows, closes, volumes, times) -> List[Dict]:
+        size = min(len(opens), len(highs), len(lows), len(closes))
+        result = []
+        for idx in range(size):
+            result.append({
+                'time': times[idx] if idx < len(times) else idx,
+                'open': opens[idx],
+                'high': highs[idx],
+                'low': lows[idx],
+                'close': closes[idx],
+                'volume': volumes[idx] if idx < len(volumes) else 0,
+            })
+        return result
 
     def _build_quickchart_url(self, token: Dict, closes: List[float]) -> Optional[str]:
         if len(closes) < 2:
