@@ -69,6 +69,8 @@ class APIClient:
         self.min_ath_market_cap = float(os.getenv('MIN_ATH_MARKET_CAP', '100000'))
         self.min_drop_from_ath = float(os.getenv('MIN_DROP_FROM_ATH', '70'))
         self.min_liquidity = float(os.getenv('MIN_LIQUIDITY', '1000'))
+        self.min_volume_24h = float(os.getenv('MIN_VOLUME_24H', '10000'))
+        self.min_buy_sell_ratio = float(os.getenv('MIN_BUY_SELL_RATIO', '1.0'))
         self.ath_lookup_limit = int(os.getenv('ATH_LOOKUP_LIMIT', '2'))
         self.holder_lookup_limit = int(os.getenv('HOLDER_LOOKUP_LIMIT', '2'))
 
@@ -809,6 +811,7 @@ class APIClient:
 
                 if self._meets_basic_revival_criteria(merged):
                     merged['alert_ready'] = self.has_confirmed_ath_revival(merged)
+                    merged['signal_grade'] = self.signal_grade(merged)
                     candidates.append(merged)
 
         ready_count = sum(1 for token in candidates if token.get('alert_ready'))
@@ -849,10 +852,25 @@ class APIClient:
             token.get('is_pump_fun') is True
             and token.get('dex_paid') is True
             and self._to_float(token.get('liquidity'), 0) >= self.min_liquidity
-            and self._to_float(token.get('volume_24h'), 0) >= 10_000
-            and self._to_float(token.get('buys_24h'), 0) > self._to_float(token.get('sells_24h'), 0)
+            and self._to_float(token.get('volume_24h'), 0) >= self.min_volume_24h
+            and self._to_float(token.get('buy_sell_ratio'), 0) >= self.min_buy_sell_ratio
             and self._to_float(token.get('revival_score'), 0) >= 55
         )
+
+    def signal_grade(self, token: Dict) -> str:
+        score = self._to_float(token.get('revival_score'), 0)
+        drop = self._to_float(token.get('drop_from_ath'), 0)
+        ath_mc = self._to_float(token.get('ath_market_cap'), 0)
+        ratio = self._to_float(token.get('buy_sell_ratio'), 0)
+        liquidity = self._to_float(token.get('liquidity'), 0)
+
+        if ath_mc >= 250_000 and drop >= 80 and ratio >= 1.35 and liquidity >= 5_000 and score >= 85:
+            return "A+"
+        if ath_mc >= 100_000 and drop >= 70 and ratio >= 1.15 and liquidity >= 3_000 and score >= 75:
+            return "A"
+        if score >= 65 and ratio >= 1.0 and liquidity >= self.min_liquidity:
+            return "B"
+        return "C"
 
     def _score_revival_candidate(self, token: Dict) -> tuple[float, List[str], List[str]]:
         score = 0.0

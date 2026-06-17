@@ -59,7 +59,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-17-19"
+APP_VERSION = "revival-detector-fix-2026-06-17-20"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -85,6 +85,8 @@ class RevivalDetectorBot:
         self.last_scan_at = None
         self.last_scan_found = 0
         self.last_scan_ready = 0
+        self.daily_report_hour = int(os.getenv('DAILY_REPORT_HOUR', '20'))
+        self.last_daily_report_date = None
         self.storage = StateStorage(os.getenv('STATE_FILE', str(DATA_DIR / "state.json")))
         self.users_configuring_settings = set()
         self.monitoring_task = None
@@ -115,7 +117,12 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("test_alert", self.test_alert))
         self.app.add_handler(CommandHandler("set_min_ath", self.set_min_ath))
         self.app.add_handler(CommandHandler("set_liquidity", self.set_liquidity))
+        self.app.add_handler(CommandHandler("set_min_drop", self.set_min_drop))
+        self.app.add_handler(CommandHandler("set_min_volume", self.set_min_volume))
+        self.app.add_handler(CommandHandler("set_buy_ratio", self.set_buy_ratio))
+        self.app.add_handler(CommandHandler("set_cooldown", self.set_cooldown))
         self.app.add_handler(CommandHandler("set_scan_interval", self.set_scan_interval))
+        self.app.add_handler(CommandHandler("daily_report", self.daily_report))
         self.app.add_handler(CommandHandler("clear", self.clear_state))
         self.app.add_handler(CommandHandler("alerts", self.show_alerts))
         self.app.add_handler(CommandHandler("cancel", self.cancel))
@@ -193,6 +200,7 @@ class RevivalDetectorBot:
         self.last_scan_at = state.get('last_scan_at')
         self.last_scan_found = int(state.get('last_scan_found') or 0)
         self.last_scan_ready = int(state.get('last_scan_ready') or 0)
+        self.last_daily_report_date = state.get('last_daily_report_date')
         logger.info(
             "Loaded state: %s monitored tokens, %s alerts",
             len(self.monitored_tokens),
@@ -208,6 +216,7 @@ class RevivalDetectorBot:
             'last_scan_at': self.last_scan_at,
             'last_scan_found': self.last_scan_found,
             'last_scan_ready': self.last_scan_ready,
+            'last_daily_report_date': self.last_daily_report_date,
             'version': APP_VERSION
         })
 
@@ -231,6 +240,13 @@ class RevivalDetectorBot:
 
     def _token_status(self, token: Dict) -> str:
         return "alert-ready" if self.api_client.has_confirmed_ath_revival(token) else "watching"
+
+    def _grade_token(self, token: Dict) -> str:
+        grade = token.get('signal_grade')
+        if not grade:
+            grade = self.api_client.signal_grade(token)
+            token['signal_grade'] = grade
+        return grade
 
     def _token_address_from_args(self, context: ContextTypes.DEFAULT_TYPE) -> str:
         return (context.args[0].strip() if context.args else "")
@@ -256,6 +272,10 @@ class RevivalDetectorBot:
             reasons.append(f"ATH MC below ${self.api_client.min_ath_market_cap:,.0f}")
         if self.api_client._to_float(token.get('drop_from_ath'), 0) < self.api_client.min_drop_from_ath:
             reasons.append(f"Drop below {self.api_client.min_drop_from_ath:.0f}%")
+        if self.api_client._to_float(token.get('volume_24h'), 0) < self.api_client.min_volume_24h:
+            reasons.append(f"Volume below ${self.api_client.min_volume_24h:,.0f}")
+        if self.api_client._to_float(token.get('buy_sell_ratio'), 0) < self.api_client.min_buy_sell_ratio:
+            reasons.append(f"Buy/sell ratio below {self.api_client.min_buy_sell_ratio:.2f}")
         if self.api_client._to_float(token.get('liquidity'), 0) < self.api_client.min_liquidity:
             reasons.append(f"Liquidity below ${self.api_client.min_liquidity:,.0f}")
         if self.api_client._to_float(token.get('buys_24h'), 0) <= self.api_client._to_float(token.get('sells_24h'), 0):
@@ -377,6 +397,11 @@ class RevivalDetectorBot:
             "/alerts - View recent alerts\n"
             "/errors - Recent warnings/errors\n"
             "/test_alert - Send test alert\n"
+            "/daily_report - Show daily report now\n"
+            "/set_min_drop 80 - Update drop filter\n"
+            "/set_min_volume 50000 - Update volume filter\n"
+            "/set_buy_ratio 1.3 - Update buy/sell filter\n"
+            "/set_cooldown 3600 - Update alert cooldown\n"
             "/help - Show help information"
         )
 
@@ -426,6 +451,11 @@ class RevivalDetectorBot:
             "/alerts - View recent alerts\n"
             "/errors - Show recent warnings/errors\n"
             "/test_alert - Send a test alert with chart\n"
+            "/daily_report - Show report now\n"
+            "/set_min_drop 80 - Update drop filter\n"
+            "/set_min_volume 50000 - Update volume filter\n"
+            "/set_buy_ratio 1.3 - Update buy/sell filter\n"
+            "/set_cooldown 3600 - Update alert cooldown\n"
             "/help - Show this help message\n\n"
             "🔹 *Filters applied:*\n"
             "• Only DEX paid tokens (configurable)\n"
@@ -570,6 +600,9 @@ class RevivalDetectorBot:
             f"Min ATH MC: ${self.api_client.min_ath_market_cap:,.0f}\n"
             f"Min drop: {self.api_client.min_drop_from_ath:.0f}%\n"
             f"Min liquidity: ${self.api_client.min_liquidity:,.0f}\n"
+            f"Min volume: ${self.api_client.min_volume_24h:,.0f}\n"
+            f"Min buy ratio: {self.api_client.min_buy_sell_ratio:.2f}\n"
+            f"Cooldown: {self.alert_cooldown_seconds}s\n"
             f"Codex API: {'on' if self.api_client.use_codex_api and self.api_client.codex_api_key else 'off'}"
         )
         await self._send_text(update, context, message)
@@ -604,6 +637,7 @@ class RevivalDetectorBot:
         message = (
             f"🔎 {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n\n"
             f"Status: {self._token_status(token)}\n"
+            f"Grade: {self._grade_token(token)}\n"
             f"ATH MC: {self._format_money(token.get('ath_market_cap'))}\n"
             f"Drop from ATH: {self._format_percent(token.get('drop_from_ath'))}\n"
             f"Liquidity: {self._format_money(token.get('liquidity'))}\n"
@@ -695,6 +729,54 @@ class RevivalDetectorBot:
         self._update_env_value("MIN_LIQUIDITY", str(int(self.api_client.min_liquidity)))
         await self._send_text(update, context, f"Min liquidity set to ${self.api_client.min_liquidity:,.0f}")
 
+    async def set_min_drop(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_min_drop 80")
+            return
+        try:
+            self.api_client.min_drop_from_ath = float(context.args[0])
+        except ValueError:
+            await self._send_text(update, context, "Value must be a number.")
+            return
+        self._update_env_value("MIN_DROP_FROM_ATH", str(int(self.api_client.min_drop_from_ath)))
+        await self._send_text(update, context, f"Min drop set to {self.api_client.min_drop_from_ath:.0f}%")
+
+    async def set_min_volume(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_min_volume 50000")
+            return
+        try:
+            self.api_client.min_volume_24h = float(context.args[0])
+        except ValueError:
+            await self._send_text(update, context, "Value must be a number.")
+            return
+        self._update_env_value("MIN_VOLUME_24H", str(int(self.api_client.min_volume_24h)))
+        await self._send_text(update, context, f"Min 24h volume set to ${self.api_client.min_volume_24h:,.0f}")
+
+    async def set_buy_ratio(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_buy_ratio 1.3")
+            return
+        try:
+            self.api_client.min_buy_sell_ratio = float(context.args[0])
+        except ValueError:
+            await self._send_text(update, context, "Value must be a number.")
+            return
+        self._update_env_value("MIN_BUY_SELL_RATIO", str(self.api_client.min_buy_sell_ratio))
+        await self._send_text(update, context, f"Min buy/sell ratio set to {self.api_client.min_buy_sell_ratio:.2f}")
+
+    async def set_cooldown(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_cooldown 3600")
+            return
+        try:
+            self.alert_cooldown_seconds = max(60, int(context.args[0]))
+        except ValueError:
+            await self._send_text(update, context, "Value must be seconds.")
+            return
+        self._update_env_value("ALERT_COOLDOWN", str(self.alert_cooldown_seconds))
+        await self._send_text(update, context, f"Alert cooldown set to {self.alert_cooldown_seconds}s")
+
     async def set_scan_interval(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not context.args:
             await self._send_text(update, context, "Use: /set_scan_interval 300")
@@ -706,6 +788,50 @@ class RevivalDetectorBot:
             return
         self._update_env_value("SCAN_INTERVAL", str(self.scan_interval_seconds))
         await self._send_text(update, context, f"Scan interval set to {self.scan_interval_seconds}s")
+
+    async def daily_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self._send_text(update, context, self._build_daily_report())
+
+    def _build_daily_report(self) -> str:
+        ready_tokens = [
+            token for token in self.monitored_tokens.values()
+            if self.api_client.has_confirmed_ath_revival(token)
+        ]
+        grade_counts = {}
+        for token in self.monitored_tokens.values():
+            grade = self._grade_token(token)
+            grade_counts[grade] = grade_counts.get(grade, 0) + 1
+
+        top = sorted(
+            ready_tokens,
+            key=lambda item: (
+                self.api_client._to_float(item.get('revival_score'), 0),
+                self.api_client._to_float(item.get('volume_24h'), 0)
+            ),
+            reverse=True
+        )[:5]
+        top_text = ""
+        for token in top:
+            top_text += (
+                f"\n• {token.get('symbol', '???')} {self._grade_token(token)} "
+                f"score {token.get('revival_score', 0):.0f}, "
+                f"drop {self._format_percent(token.get('drop_from_ath'))}, "
+                f"vol {self._format_money(token.get('volume_24h'))}"
+            )
+        if not top_text:
+            top_text = "\nNo alert-ready tokens yet."
+
+        return (
+            "📊 Daily Revival Report\n\n"
+            f"Monitoring: {len(self.monitored_tokens)}\n"
+            f"Alert-ready: {len(ready_tokens)}\n"
+            f"Alerts stored: {len(self.alerts)}\n"
+            f"Last scan found: {self.last_scan_found}\n"
+            f"Last scan ready: {self.last_scan_ready}\n"
+            f"Grades: A+={grade_counts.get('A+', 0)}, A={grade_counts.get('A', 0)}, "
+            f"B={grade_counts.get('B', 0)}, C={grade_counts.get('C', 0)}\n"
+            f"\nTop ready:{top_text}"
+        )
 
     async def clear_state(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         self.monitored_tokens = {}
@@ -1025,6 +1151,23 @@ class RevivalDetectorBot:
             await self.ready(update, context)
         elif data == "status":
             await self.status(update, context)
+        elif data.startswith("why_token:"):
+            address = data.split(":", 1)[1]
+            token = self.monitored_tokens.get(address)
+            if not token:
+                await self._send_text(update, context, "Token not found in watchlist.")
+                return
+            reasons = "\n".join(f"- {reason}" for reason in self._not_ready_reasons(token))
+            await self._send_text(
+                update,
+                context,
+                f"🔎 {token.get('symbol', '???')} {self._grade_token(token)}\n\n{reasons}"
+            )
+        elif data.startswith("mute_token:"):
+            address = data.split(":", 1)[1]
+            token = self.monitored_tokens.pop(address, None)
+            self._save_state()
+            await self._send_text(update, context, f"Muted {token.get('symbol', address) if token else address}.")
         elif data.startswith("monitor_page:"):
             try:
                 page = int(data.split(":", 1)[1])
@@ -1084,6 +1227,7 @@ class RevivalDetectorBot:
                 self.last_scan_at = datetime.utcnow().isoformat()
                 self.last_scan_found = len(candidates)
                 self.last_scan_ready = sum(1 for token in candidates if token.get('alert_ready'))
+                await self._send_daily_report_if_due(app)
                 self._save_state()
                 logger.info(f"Monitoring {len(self.monitored_tokens)} tokens. Found {len(candidates)} new candidates.")
                 await asyncio.sleep(self.scan_interval_seconds)
@@ -1091,6 +1235,21 @@ class RevivalDetectorBot:
             except Exception as e:
                 logger.error(f"Error in monitoring loop: {str(e)}")
                 await asyncio.sleep(60)  # Wait before retrying
+
+    async def _send_daily_report_if_due(self, app: Application):
+        now = datetime.now()
+        today = now.date().isoformat()
+        if now.hour != self.daily_report_hour or self.last_daily_report_date == today:
+            return
+        report = self._build_daily_report()
+        for user_id, settings in self.user_settings.items():
+            if not settings.get('notification_enabled', True):
+                continue
+            try:
+                await app.bot.send_message(chat_id=user_id, text=report)
+            except Exception as exc:
+                logger.error(f"Daily report failed for user {user_id}: {exc}")
+        self.last_daily_report_date = today
 
     async def _send_candidate_alert(self, app: Application, address: str, token: Dict, force: bool = False):
         if not token.get('ath_available') and not token.get('ath_error'):
@@ -1124,13 +1283,21 @@ class RevivalDetectorBot:
         self._save_state()
 
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📈 Chart", url=token.get('url') or f"https://dexscreener.com/solana/{address}")],
-            [InlineKeyboardButton("💰 Buy", url=f"https://pump.fun/{address}")]
+            [
+                InlineKeyboardButton("📈 Chart", url=token.get('url') or f"https://dexscreener.com/solana/{address}"),
+                InlineKeyboardButton("💰 Buy", url=f"https://pump.fun/{address}")
+            ],
+            [
+                InlineKeyboardButton("🔎 Why?", callback_data=f"why_token:{address}"),
+                InlineKeyboardButton("🔇 Mute", callback_data=f"mute_token:{address}")
+            ]
         ])
         reasons = ', '.join(token.get('signal_reasons', [])[:4]) or 'revival signal'
+        grade = self._grade_token(token)
         caption = (
             "🚨 REVIVAL ALERT 🚨\n\n"
             f"🔹 {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n"
+            f"🏆 Grade: {grade}\n"
             f"🔥 Score: {token.get('revival_score', 0):.0f}/100\n"
             f"🎯 {reasons}\n\n"
             f"💰 Price: ${token.get('price', 0):,.8f}\n"
