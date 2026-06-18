@@ -42,6 +42,23 @@ cd /Users/ximayser/TelegramBots/RevivalDetector
 ./restart_bot.sh
 ```
 
+## Web Dashboard
+
+Run the local dashboard:
+
+```bash
+cd /Users/ximayser/TelegramBots/RevivalDetector
+./start_dashboard.sh
+```
+
+Open:
+
+```text
+http://localhost:8080/
+```
+
+The dashboard shows watchlist tokens, grades, ready status, charts, recent alerts, filters, and token details.
+
 ## Telegram Commands
 
 - `/start` - main menu.
