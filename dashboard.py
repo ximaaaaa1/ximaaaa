@@ -7,7 +7,7 @@ import json
 import mimetypes
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -42,6 +42,71 @@ def token_ready(token):
 
 def token_grade(token):
     return token.get("signal_grade") or "C"
+
+
+def token_hot_score(token):
+    score = _num(token.get("revival_score"))
+    volume_1h = _num(token.get("volume_1h"))
+    volume_24h = _num(token.get("volume_24h"))
+    liquidity = _num(token.get("liquidity"))
+    buys = _num(token.get("buys_24h"))
+    sells = _num(token.get("sells_24h"))
+    price_h1 = _num(token.get("price_change_h1"))
+    buy_ratio = buys / max(sells, 1)
+
+    hot = score
+    hot += min(volume_1h / 2_000, 25)
+    hot += min(volume_24h / 100_000, 20)
+    hot += min(liquidity / 5_000, 15)
+    hot += min(max(buy_ratio - 1, 0) * 12, 18)
+    hot += min(max(price_h1, 0) / 4, 15)
+    return round(hot, 1)
+
+
+def token_quality(token):
+    liquidity = _num(token.get("liquidity"))
+    volume_24h = _num(token.get("volume_24h"))
+    buys = _num(token.get("buys_24h"))
+    sells = _num(token.get("sells_24h"))
+    ath = _num(token.get("ath_market_cap"))
+    drop = _num(token.get("drop_from_ath"))
+
+    if ath >= 100_000 and drop >= 70 and liquidity >= 5_000 and volume_24h >= 50_000 and buys >= sells:
+        return "Send alert"
+    if liquidity >= 3_000 and volume_24h >= 15_000 and buys >= sells * 0.9:
+        return "Hot"
+    if volume_24h >= 5_000 or liquidity >= 2_000:
+        return "Watch"
+    return "High risk"
+
+
+def token_why(token):
+    parts = []
+    ath = _num(token.get("ath_market_cap"))
+    drop = _num(token.get("drop_from_ath"))
+    volume_1h = _num(token.get("volume_1h"))
+    volume_24h = _num(token.get("volume_24h"))
+    liquidity = _num(token.get("liquidity"))
+    buys = _num(token.get("buys_24h"))
+    sells = _num(token.get("sells_24h"))
+    price_h1 = _num(token.get("price_change_h1"))
+
+    if ath:
+        parts.append(f"ATH ${ath/1000:.0f}K" if ath < 1_000_000 else f"ATH ${ath/1_000_000:.1f}M")
+    if drop:
+        parts.append(f"drop {drop:.0f}%")
+    if volume_1h:
+        parts.append(f"1h vol ${volume_1h/1000:.0f}K")
+    elif volume_24h:
+        parts.append(f"24h vol ${volume_24h/1000:.0f}K")
+    if buys or sells:
+        side = "buyers>" if buys > sells else "sellers>"
+        parts.append(f"{side} {int(buys)}/{int(sells)}")
+    if liquidity:
+        parts.append(f"liq ${liquidity/1000:.0f}K")
+    if price_h1 > 0:
+        parts.append(f"1h +{price_h1:.0f}%")
+    return ", ".join(parts[:4]) or "waiting for stronger signal"
 
 
 def _chart_path_for(address):
@@ -92,6 +157,9 @@ def build_state_payload():
             "volume_1h": token.get("volume_1h"),
             "volume_6h": token.get("volume_6h"),
             "volume_24h": token.get("volume_24h"),
+            "price_change_h1": token.get("price_change_h1"),
+            "price_change_h6": token.get("price_change_h6"),
+            "price_change_h24": token.get("price_change_h24"),
             "liquidity": token.get("liquidity"),
             "buys_24h": token.get("buys_24h"),
             "sells_24h": token.get("sells_24h"),
@@ -101,6 +169,9 @@ def build_state_payload():
         }
         item["ready"] = token_ready(item)
         item["signal_grade"] = token_grade(item)
+        item["hot_score"] = token_hot_score(item)
+        item["quality"] = token_quality(item)
+        item["why"] = token_why(item)
         chart_name = _chart_path_for(token_address)
         item["local_chart_url"] = f"/charts/{chart_name}" if chart_name else ""
         tokens.append(item)
@@ -109,6 +180,7 @@ def build_state_payload():
     tokens.sort(
         key=lambda item: (
             item.get("ready", False),
+            _num(item.get("hot_score")),
             grade_rank.get(item.get("signal_grade"), 0),
             _num(item.get("revival_score")),
             _num(item.get("volume_24h")),
@@ -152,6 +224,46 @@ async def index(_request):
 
 async def api_state(_request):
     return web.json_response(build_state_payload())
+
+
+async def api_pair(request):
+    pair = request.match_info["pair"]
+    safe_pair = "".join(ch for ch in pair if ch.isalnum())
+    if not safe_pair:
+        raise web.HTTPBadRequest(text="Invalid pair")
+
+    url = f"https://api.dexscreener.com/latest/dex/pairs/solana/{safe_pair}"
+    async with ClientSession() as session:
+        async with session.get(url, timeout=10) as response:
+            if response.status != 200:
+                raise web.HTTPBadGateway(text=f"DexScreener returned {response.status}")
+            data = await response.json()
+
+    pair_data = data.get("pair") or {}
+    txns = pair_data.get("txns") or {}
+    volume = pair_data.get("volume") or {}
+    price_change = pair_data.get("priceChange") or {}
+    liquidity = pair_data.get("liquidity") or {}
+
+    h24_txns = txns.get("h24") or {}
+    payload = {
+        "price": _num(pair_data.get("priceUsd")),
+        "market_cap": _num(pair_data.get("marketCap") or pair_data.get("fdv")),
+        "liquidity": _num(liquidity.get("usd")),
+        "volume_1h": _num(volume.get("h1")),
+        "volume_6h": _num(volume.get("h6")),
+        "volume_24h": _num(volume.get("h24")),
+        "price_change_h1": _num(price_change.get("h1")),
+        "price_change_h6": _num(price_change.get("h6")),
+        "price_change_h24": _num(price_change.get("h24")),
+        "buys_24h": _num(h24_txns.get("buys")),
+        "sells_24h": _num(h24_txns.get("sells")),
+        "url": pair_data.get("url"),
+    }
+    payload["hot_score"] = token_hot_score(payload)
+    payload["quality"] = token_quality(payload)
+    payload["why"] = token_why(payload)
+    return web.json_response(payload)
 
 
 async def api_stream(_request):
@@ -431,6 +543,9 @@ HTML = r"""<!doctype html>
     tr.is-new {
       animation: rowFlash 2.2s ease-out 1;
     }
+    tr.is-watched {
+      box-shadow: inset 3px 0 0 var(--blue);
+    }
     .token-cell {
       display: grid;
       grid-template-columns: 34px minmax(0, 1fr);
@@ -484,6 +599,33 @@ HTML = r"""<!doctype html>
     .positive { color: var(--green); }
     .negative { color: var(--red); }
     .muted { color: var(--muted); }
+    .why-cell {
+      max-width: 260px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+    }
+    .spark {
+      width: 96px;
+      height: 30px;
+      display: block;
+    }
+    .quality {
+      display: inline-flex;
+      align-items: center;
+      height: 23px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: rgba(23, 33, 48, .9);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .quality.send-alert { color: var(--green); border-color: rgba(24, 201, 139, .44); }
+    .quality.hot { color: var(--amber); border-color: rgba(243, 180, 63, .44); }
+    .quality.high-risk { color: var(--red); border-color: rgba(239, 83, 80, .44); }
 
     .detail-head {
       display: flex;
@@ -702,6 +844,15 @@ HTML = r"""<!doctype html>
       border-color: var(--green);
       font-weight: 800;
     }
+    .token-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .token-actions button {
+      min-width: 86px;
+    }
     .side-section {
       border-top: 1px solid var(--line);
       padding-top: 14px;
@@ -809,6 +960,9 @@ HTML = r"""<!doctype html>
         </select>
         <button id="onlyReady">Ready</button>
         <button id="withCharts">Charts</button>
+        <button id="hotOnly">Hot</button>
+        <button id="cleanOnly">Clean</button>
+        <button id="showIgnored">Ignored</button>
         <button id="clearFilters">Clear</button>
       </section>
 
@@ -818,8 +972,12 @@ HTML = r"""<!doctype html>
             <thead>
               <tr>
                 <th>Token</th>
+                <th>Mini</th>
                 <th>Grade</th>
+                <th>Quality</th>
                 <th>Status</th>
+                <th>Why</th>
+                <th>Hot</th>
                 <th>Score</th>
                 <th>ATH MC</th>
                 <th>Drop</th>
@@ -854,6 +1012,11 @@ HTML = r"""<!doctype html>
     let selected = null;
     let readyOnly = false;
     let chartsOnly = false;
+    let hotOnly = false;
+    let cleanOnly = localStorage.getItem('revival.cleanOnly') !== '0';
+    let showIgnored = false;
+    let watchedTokens = new Set(JSON.parse(localStorage.getItem('revival.watched') || '[]'));
+    let ignoredTokens = new Set(JSON.parse(localStorage.getItem('revival.ignored') || '[]'));
     let knownTokens = new Set();
     let newTokens = new Set();
     let feed = [];
@@ -894,6 +1057,18 @@ HTML = r"""<!doctype html>
       if (n >= 1) return '$' + n.toFixed(2);
       if (n >= 0.01) return '$' + n.toFixed(4);
       return '$' + n.toPrecision(3);
+    };
+    const qualityClass = value => String(value || '').toLowerCase().replace(/\s+/g, '-');
+    const isTrash = token => {
+      if (watchedTokens.has(token.address)) return false;
+      return Number(token.liquidity || 0) < 2500
+        || Number(token.volume_24h || 0) < 5000
+        || Number(token.buys_24h || 0) < Number(token.sells_24h || 0) * 0.55;
+    };
+    const persistSets = () => {
+      localStorage.setItem('revival.watched', JSON.stringify([...watchedTokens]));
+      localStorage.setItem('revival.ignored', JSON.stringify([...ignoredTokens]));
+      localStorage.setItem('revival.cleanOnly', cleanOnly ? '1' : '0');
     };
     const timeAgo = value => {
       if (!value) return '-';
@@ -977,6 +1152,10 @@ HTML = r"""<!doctype html>
       const q = $('search').value.trim().toLowerCase();
       const grade = $('grade').value;
       return (state.tokens || []).filter(t => {
+        if (!showIgnored && ignoredTokens.has(t.address)) return false;
+        if (showIgnored && !ignoredTokens.has(t.address)) return false;
+        if (cleanOnly && isTrash(t)) return false;
+        if (hotOnly && !(Number(t.hot_score || 0) >= 110 || t.quality === 'Send alert' || t.quality === 'Hot')) return false;
         if (readyOnly && !t.ready) return false;
         if (chartsOnly && !dexChartUrl(t) && !t.local_chart_url && !(t.chart_ohlcv || []).length) return false;
         if (grade && t.signal_grade !== grade) return false;
@@ -1001,6 +1180,7 @@ HTML = r"""<!doctype html>
       renderDetail();
       renderFeed();
       renderAlerts();
+      drawSparklines();
     }
 
     function renderRows() {
@@ -1008,8 +1188,10 @@ HTML = r"""<!doctype html>
       $('rows').innerHTML = rows.map(t => {
         const isSelected = t.address === selected ? 'selected' : '';
         const isNew = newTokens.has(t.address) ? 'is-new' : '';
+        const isWatched = watchedTokens.has(t.address) ? 'is-watched' : '';
+        const closes = (t.chart_ohlcv || []).map(c => Number(c.close || 0)).filter(Boolean).slice(-32).join(',');
         return `
-          <tr class="${isSelected} ${isNew}" data-address="${esc(t.address)}">
+          <tr class="${isSelected} ${isNew} ${isWatched}" data-address="${esc(t.address)}">
             <td>
               <div class="token-cell">
                 <span class="avatar">${esc((t.symbol || '?').slice(0, 1))}</span>
@@ -1019,8 +1201,12 @@ HTML = r"""<!doctype html>
                 </span>
               </div>
             </td>
+            <td><canvas class="spark" width="96" height="30" data-closes="${esc(closes)}"></canvas></td>
             <td><span class="grade ${gradeClass(t.signal_grade)}">${esc(t.signal_grade)}</span></td>
+            <td><span class="quality ${qualityClass(t.quality)}">${esc(t.quality || 'Watch')}</span></td>
             <td><span class="status ${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span></td>
+            <td><div class="why-cell" title="${esc(t.why || '')}">${esc(t.why || '')}</div></td>
+            <td>${Number(t.hot_score || 0).toFixed(0)}</td>
             <td>${Number(t.revival_score || 0).toFixed(0)}</td>
             <td>${compact(t.ath_market_cap)}</td>
             <td class="${Number(t.drop_from_ath || 0) >= 70 ? 'positive' : 'muted'}">${pct(t.drop_from_ath)}</td>
@@ -1037,6 +1223,35 @@ HTML = r"""<!doctype html>
           renderRows();
           renderDetail();
         };
+      });
+      drawSparklines();
+    }
+
+    function drawSparklines() {
+      document.querySelectorAll('canvas.spark').forEach(canvas => {
+        const values = String(canvas.dataset.closes || '').split(',').map(Number).filter(Boolean);
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        if (values.length < 2) {
+          ctx.fillStyle = 'rgba(145,160,180,.32)';
+          ctx.fillRect(8, h / 2, w - 16, 1);
+          return;
+        }
+        const min = Math.min(...values);
+        const max = Math.max(...values);
+        const span = Math.max(max - min, max * 0.001, 1e-12);
+        ctx.strokeStyle = values[values.length - 1] >= values[0] ? '#18c98b' : '#ef5350';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        values.forEach((value, i) => {
+          const x = 4 + (w - 8) * i / (values.length - 1);
+          const y = 4 + (h - 8) * (1 - (value - min) / span);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
       });
     }
 
@@ -1072,6 +1287,11 @@ HTML = r"""<!doctype html>
           ${t.url ? `<a href="${esc(t.url)}" target="_blank">Open DEX</a>` : ''}
         </div>
 
+        <div class="token-actions">
+          <button id="watchToken" type="button">${watchedTokens.has(t.address) ? 'Unwatch' : 'Watch'}</button>
+          <button id="ignoreToken" type="button">${ignoredTokens.has(t.address) ? 'Unignore' : 'Ignore'}</button>
+        </div>
+
         <div class="chart-shell ${dexUrl ? 'has-dex' : ''}">
           ${chartMarkup}
           <span class="chart-badge">${esc(chartMode)}</span>
@@ -1080,6 +1300,8 @@ HTML = r"""<!doctype html>
         </div>
 
         <div class="kv">
+          <div><span>Price</span>${priceFmt(t.price)}</div>
+          <div><span>1h change</span>${Number(t.price_change_h1 || 0).toFixed(1)}%</div>
           <div><span>ATH MC</span>${compact(t.ath_market_cap)}</div>
           <div><span>Drop from ATH</span>${pct(t.drop_from_ath)}</div>
           <div><span>Volume 24h</span>${compact(t.volume_24h)}</div>
@@ -1110,6 +1332,49 @@ HTML = r"""<!doctype html>
           document.body.classList.toggle('chart-focus');
           focusButton.textContent = document.body.classList.contains('chart-focus') ? 'Exit focus' : 'Focus chart';
         };
+      }
+      const watchButton = $('watchToken');
+      if (watchButton) {
+        watchButton.onclick = () => {
+          if (watchedTokens.has(t.address)) watchedTokens.delete(t.address);
+          else {
+            watchedTokens.add(t.address);
+            ignoredTokens.delete(t.address);
+          }
+          persistSets();
+          render();
+        };
+      }
+      const ignoreButton = $('ignoreToken');
+      if (ignoreButton) {
+        ignoreButton.onclick = () => {
+          if (ignoredTokens.has(t.address)) ignoredTokens.delete(t.address);
+          else {
+            ignoredTokens.add(t.address);
+            watchedTokens.delete(t.address);
+          }
+          persistSets();
+          render();
+        };
+      }
+    }
+
+    async function refreshSelectedToken() {
+      const token = state.tokens.find(t => t.address === selected);
+      if (!token || !token.pair_address) return;
+      try {
+        const res = await fetch(`/api/pair/${encodeURIComponent(token.pair_address)}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const fresh = await res.json();
+        for (const key of ['price', 'market_cap', 'liquidity', 'volume_1h', 'volume_6h', 'volume_24h', 'price_change_h1', 'price_change_h6', 'price_change_h24', 'buys_24h', 'sells_24h', 'url']) {
+          if (fresh[key] !== undefined && fresh[key] !== null) token[key] = fresh[key];
+        }
+        token.hot_score = Math.max(Number(token.hot_score || 0), Number(fresh.hot_score || 0));
+        if (!token.why) token.why = fresh.why;
+        if (!token.quality || token.quality === 'Watch') token.quality = fresh.quality;
+        renderRows();
+        renderDetail();
+      } catch {
       }
     }
 
@@ -1300,19 +1565,41 @@ HTML = r"""<!doctype html>
       $('withCharts').classList.toggle('active', chartsOnly);
       render();
     };
+    $('hotOnly').onclick = () => {
+      hotOnly = !hotOnly;
+      $('hotOnly').classList.toggle('active', hotOnly);
+      render();
+    };
+    $('cleanOnly').classList.toggle('active', cleanOnly);
+    $('cleanOnly').onclick = () => {
+      cleanOnly = !cleanOnly;
+      $('cleanOnly').classList.toggle('active', cleanOnly);
+      persistSets();
+      render();
+    };
+    $('showIgnored').onclick = () => {
+      showIgnored = !showIgnored;
+      $('showIgnored').classList.toggle('active', showIgnored);
+      render();
+    };
     $('clearFilters').onclick = () => {
       $('search').value = '';
       $('grade').value = '';
       readyOnly = false;
       chartsOnly = false;
+      hotOnly = false;
+      showIgnored = false;
       $('onlyReady').classList.remove('active');
       $('withCharts').classList.remove('active');
+      $('hotOnly').classList.remove('active');
+      $('showIgnored').classList.remove('active');
       render();
     };
     window.addEventListener('resize', resizeDexFrame);
 
     connectStream();
     load();
+    setInterval(refreshSelectedToken, 15000);
   </script>
 </body>
 </html>
@@ -1328,6 +1615,7 @@ def main():
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/api/state", api_state)
+    app.router.add_get("/api/pair/{pair}", api_pair)
     app.router.add_get("/api/stream", api_stream)
     app.router.add_get("/charts/{name}", chart_file)
     web.run_app(app, host=args.host, port=args.port)
