@@ -317,7 +317,7 @@ HTML = r"""<!doctype html>
 
     .shell {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 430px;
+      grid-template-columns: minmax(520px, .9fr) minmax(640px, 1.1fr);
       min-height: calc(100vh - 68px);
     }
     main {
@@ -511,7 +511,8 @@ HTML = r"""<!doctype html>
     }
     .chart-shell {
       width: 100%;
-      aspect-ratio: 5 / 3;
+      min-height: 540px;
+      height: min(62vh, 680px);
       border: 1px solid var(--line);
       border-radius: 8px;
       background:
@@ -538,6 +539,25 @@ HTML = r"""<!doctype html>
       z-index: 1;
       border: 0;
       background: #070b10;
+    }
+    .dex-frame-wrap {
+      width: 100%;
+      height: 100%;
+      position: relative;
+      z-index: 1;
+      overflow: hidden;
+      background: #070b10;
+      --dex-scale: 1;
+      --dex-frame-height: 760px;
+    }
+    .dex-frame-wrap .dex-chart {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 920px;
+      height: var(--dex-frame-height);
+      transform: scale(var(--dex-scale));
+      transform-origin: top left;
     }
     .chart-badge {
       position: absolute;
@@ -593,7 +613,7 @@ HTML = r"""<!doctype html>
     }
     .kv {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 8px;
       margin-bottom: 12px;
     }
@@ -610,6 +630,49 @@ HTML = r"""<!doctype html>
       color: var(--muted);
       font-size: 12px;
       margin-bottom: 4px;
+    }
+    .chart-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      justify-content: flex-end;
+      margin: -2px 0 10px;
+    }
+    .chart-actions button,
+    .chart-actions a {
+      height: 30px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--surface-2);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0 9px;
+      font-size: 12px;
+    }
+    body.chart-focus {
+      overflow: hidden;
+    }
+    body.chart-focus .shell {
+      grid-template-columns: 1fr;
+    }
+    body.chart-focus main,
+    body.chart-focus .side-section,
+    body.chart-focus .kv,
+    body.chart-focus .reasons,
+    body.chart-focus .links {
+      display: none;
+    }
+    body.chart-focus aside {
+      border-left: 0;
+      height: calc(100vh - 68px);
+      padding: 12px;
+    }
+    body.chart-focus .chart-shell {
+      height: calc(100vh - 158px);
+      min-height: 0;
+      margin-bottom: 0;
     }
     .reasons {
       color: var(--muted);
@@ -662,7 +725,7 @@ HTML = r"""<!doctype html>
     }
     @keyframes sweep {
       from { transform: translateX(-4px); }
-      to { transform: translateX(430px); }
+      to { transform: translateX(760px); }
     }
     @keyframes breathe {
       0%, 100% { opacity: .35; }
@@ -681,7 +744,11 @@ HTML = r"""<!doctype html>
         border-left: 0;
         border-top: 1px solid var(--line);
       }
-      .chart-shell { max-height: 520px; }
+      .chart-shell {
+        height: 560px;
+        min-height: 480px;
+      }
+      .kv { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 820px) {
       header {
@@ -695,6 +762,13 @@ HTML = r"""<!doctype html>
       .table-wrap { max-height: none; }
       .kv { grid-template-columns: 1fr; }
       .links { grid-template-columns: 1fr; }
+      .chart-shell {
+        height: 500px;
+        min-height: 430px;
+      }
+      .chart-shell.has-dex {
+        height: 560px;
+      }
     }
   </style>
 </head>
@@ -977,7 +1051,7 @@ HTML = r"""<!doctype html>
       const dexUrl = dexChartUrl(t);
       const chartMode = dexUrl ? 'DEX live' : (candleCount ? `${candleCount} candles` : 'live estimate');
       const chartMarkup = dexUrl
-        ? `<iframe class="dex-chart" src="${esc(dexUrl)}" title="${esc(t.symbol || 'token')} DexScreener chart" loading="eager"></iframe>`
+        ? `<div class="dex-frame-wrap"><iframe class="dex-chart" src="${esc(dexUrl)}" title="${esc(t.symbol || 'token')} DexScreener chart" loading="eager"></iframe></div>`
         : `<canvas class="live-chart" id="liveChart" aria-label="${esc(t.symbol || 'token')} live chart"></canvas>`;
       const reasons = Array.isArray(t.signal_reasons) ? t.signal_reasons.join(', ') : (t.reason || '');
 
@@ -991,6 +1065,11 @@ HTML = r"""<!doctype html>
             </div>
           </div>
           <span class="status ${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span>
+        </div>
+
+        <div class="chart-actions">
+          <button id="chartFocus" type="button">${document.body.classList.contains('chart-focus') ? 'Exit focus' : 'Focus chart'}</button>
+          ${t.url ? `<a href="${esc(t.url)}" target="_blank">Open DEX</a>` : ''}
         </div>
 
         <div class="chart-shell ${dexUrl ? 'has-dex' : ''}">
@@ -1021,9 +1100,28 @@ HTML = r"""<!doctype html>
       `;
       if (dexUrl) {
         if (chartAnimationId) cancelAnimationFrame(chartAnimationId);
+        resizeDexFrame();
       } else {
         startLiveChart(t);
       }
+      const focusButton = $('chartFocus');
+      if (focusButton) {
+        focusButton.onclick = () => {
+          document.body.classList.toggle('chart-focus');
+          focusButton.textContent = document.body.classList.contains('chart-focus') ? 'Exit focus' : 'Focus chart';
+        };
+      }
+    }
+
+    function resizeDexFrame() {
+      const wrap = document.querySelector('.dex-frame-wrap');
+      if (!wrap) return;
+      const targetWidth = 920;
+      const width = Math.max(260, wrap.getBoundingClientRect().width);
+      const height = Math.max(420, wrap.getBoundingClientRect().height);
+      const scale = Math.min(1, width / targetWidth);
+      wrap.style.setProperty('--dex-scale', String(scale));
+      wrap.style.setProperty('--dex-frame-height', `${Math.ceil(height / scale)}px`);
     }
 
     function makeFallbackCandles(token) {
@@ -1211,6 +1309,7 @@ HTML = r"""<!doctype html>
       $('withCharts').classList.remove('active');
       render();
     };
+    window.addEventListener('resize', resizeDexFrame);
 
     connectStream();
     load();
