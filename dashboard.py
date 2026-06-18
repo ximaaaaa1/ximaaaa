@@ -79,6 +79,7 @@ def build_state_payload():
             "symbol": token.get("symbol"),
             "name": token.get("name"),
             "url": token.get("url"),
+            "pair_address": token.get("pair_address"),
             "timestamp": token.get("timestamp"),
             "ath_available": token.get("ath_available"),
             "ath_market_cap": token.get("ath_market_cap"),
@@ -136,7 +137,10 @@ def build_state_payload():
             "watchlist": len(tokens),
             "ready": sum(1 for token in tokens if token.get("ready")),
             "strong": sum(1 for token in tokens if token.get("signal_grade") in {"A+", "A"}),
-            "with_charts": sum(1 for token in tokens if token.get("local_chart_url") or token.get("chart_ohlcv")),
+            "with_charts": sum(
+                1 for token in tokens
+                if token.get("url") or token.get("pair_address") or token.get("local_chart_url") or token.get("chart_ohlcv")
+            ),
             "alerts": len(alerts),
         },
     }
@@ -526,6 +530,15 @@ HTML = r"""<!doctype html>
       position: relative;
       z-index: 1;
     }
+    .dex-chart {
+      width: 100%;
+      height: 100%;
+      display: block;
+      position: relative;
+      z-index: 1;
+      border: 0;
+      background: #070b10;
+    }
     .chart-badge {
       position: absolute;
       left: 10px;
@@ -551,6 +564,10 @@ HTML = r"""<!doctype html>
       border-radius: 50%;
       background: var(--green);
       box-shadow: 0 0 10px rgba(24, 201, 139, .9);
+    }
+    .chart-shell.has-dex .price-line,
+    .chart-shell.has-dex .live-sweep {
+      display: none;
     }
     .live-sweep {
       position: absolute;
@@ -783,6 +800,20 @@ HTML = r"""<!doctype html>
       return '$' + n.toFixed(0);
     };
     const pct = n => Number(n || 0) ? Number(n).toFixed(1) + '%' : 'limited';
+    const dexChartUrl = token => {
+      const raw = token.url || (token.pair_address ? `https://dexscreener.com/solana/${token.pair_address}` : '');
+      if (!raw || !raw.includes('dexscreener.com')) return '';
+      try {
+        const url = new URL(raw);
+        url.searchParams.set('embed', '1');
+        url.searchParams.set('theme', 'dark');
+        url.searchParams.set('trades', '0');
+        url.searchParams.set('info', '0');
+        return url.toString();
+      } catch {
+        return '';
+      }
+    };
     const priceFmt = n => {
       n = Number(n || 0);
       if (!n) return '$0';
@@ -824,7 +855,7 @@ HTML = r"""<!doctype html>
       state = next;
       chartVersion = Date.now();
       if (!selected || !state.tokens.some(t => t.address === selected)) {
-        const preferred = state.tokens.find(t => (t.chart_ohlcv || []).length || t.local_chart_url) || state.tokens[0];
+        const preferred = state.tokens.find(t => dexChartUrl(t) || (t.chart_ohlcv || []).length || t.local_chart_url) || state.tokens[0];
         selected = preferred?.address || null;
       }
       render();
@@ -873,7 +904,7 @@ HTML = r"""<!doctype html>
       const grade = $('grade').value;
       return (state.tokens || []).filter(t => {
         if (readyOnly && !t.ready) return false;
-        if (chartsOnly && !t.local_chart_url && !(t.chart_ohlcv || []).length) return false;
+        if (chartsOnly && !dexChartUrl(t) && !t.local_chart_url && !(t.chart_ohlcv || []).length) return false;
         if (grade && t.signal_grade !== grade) return false;
         if (q) {
           const hay = [t.symbol, t.name, t.address].join(' ').toLowerCase();
@@ -890,7 +921,7 @@ HTML = r"""<!doctype html>
       $('statTokens').textContent = summary.watchlist ?? state.tokens.length;
       $('statReady').textContent = summary.ready ?? state.tokens.filter(t => t.ready).length;
       $('statA').textContent = summary.strong ?? state.tokens.filter(t => t.signal_grade === 'A+' || t.signal_grade === 'A').length;
-      $('statCharts').textContent = summary.with_charts ?? state.tokens.filter(t => t.local_chart_url || (t.chart_ohlcv || []).length).length;
+      $('statCharts').textContent = summary.with_charts ?? state.tokens.filter(t => dexChartUrl(t) || t.local_chart_url || (t.chart_ohlcv || []).length).length;
       $('statAlerts').textContent = summary.alerts ?? state.alerts.length;
       renderRows();
       renderDetail();
@@ -943,7 +974,11 @@ HTML = r"""<!doctype html>
       }
       selected = t.address;
       const candleCount = (t.chart_ohlcv || []).length;
-      const chartMode = candleCount ? `${candleCount} candles` : 'live estimate';
+      const dexUrl = dexChartUrl(t);
+      const chartMode = dexUrl ? 'DEX live' : (candleCount ? `${candleCount} candles` : 'live estimate');
+      const chartMarkup = dexUrl
+        ? `<iframe class="dex-chart" src="${esc(dexUrl)}" title="${esc(t.symbol || 'token')} DexScreener chart" loading="eager"></iframe>`
+        : `<canvas class="live-chart" id="liveChart" aria-label="${esc(t.symbol || 'token')} live chart"></canvas>`;
       const reasons = Array.isArray(t.signal_reasons) ? t.signal_reasons.join(', ') : (t.reason || '');
 
       $('detail').innerHTML = `
@@ -958,8 +993,8 @@ HTML = r"""<!doctype html>
           <span class="status ${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span>
         </div>
 
-        <div class="chart-shell">
-          <canvas class="live-chart" id="liveChart" aria-label="${esc(t.symbol || 'token')} live chart"></canvas>
+        <div class="chart-shell ${dexUrl ? 'has-dex' : ''}">
+          ${chartMarkup}
           <span class="chart-badge">${esc(chartMode)}</span>
           <span class="price-line"></span>
           <span class="live-sweep"></span>
@@ -984,7 +1019,11 @@ HTML = r"""<!doctype html>
           <a href="https://solscan.io/token/${esc(t.address)}" target="_blank">Solscan</a>
         </div>
       `;
-      startLiveChart(t);
+      if (dexUrl) {
+        if (chartAnimationId) cancelAnimationFrame(chartAnimationId);
+      } else {
+        startLiveChart(t);
+      }
     }
 
     function makeFallbackCandles(token) {
