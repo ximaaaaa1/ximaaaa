@@ -29,6 +29,7 @@ from telegram.ext import (
 
 from api_client import APIClient
 from chart_renderer import render_candlestick_chart
+from exporter import export_watchlist
 from storage import StateStorage
 
 # Load environment variables
@@ -38,9 +39,11 @@ PROJECT_DIR = Path(__file__).resolve().parent
 LOG_DIR = PROJECT_DIR / "logs"
 DATA_DIR = PROJECT_DIR / "data"
 CHART_DIR = DATA_DIR / "charts"
+EXPORT_DIR = DATA_DIR / "exports"
 LOG_DIR.mkdir(exist_ok=True)
 DATA_DIR.mkdir(exist_ok=True)
 CHART_DIR.mkdir(exist_ok=True)
+EXPORT_DIR.mkdir(exist_ok=True)
 
 # Configure logging
 logging.basicConfig(
@@ -59,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-17-20"
+APP_VERSION = "revival-detector-fix-2026-06-17-21"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -86,6 +89,7 @@ class RevivalDetectorBot:
         self.last_scan_found = 0
         self.last_scan_ready = 0
         self.daily_report_hour = int(os.getenv('DAILY_REPORT_HOUR', '20'))
+        self.refresh_existing_limit = int(os.getenv('REFRESH_EXISTING_LIMIT', '20'))
         self.last_daily_report_date = None
         self.storage = StateStorage(os.getenv('STATE_FILE', str(DATA_DIR / "state.json")))
         self.users_configuring_settings = set()
@@ -108,6 +112,7 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("settings", self.settings))
         self.app.add_handler(CommandHandler("scan", self.scan))
         self.app.add_handler(CommandHandler("chart", self.chart))
+        self.app.add_handler(CommandHandler("token", self.token_detail))
         self.app.add_handler(CommandHandler("monitor", self.show_monitored))
         self.app.add_handler(CommandHandler("watchlist", self.watchlist))
         self.app.add_handler(CommandHandler("ready", self.ready))
@@ -123,6 +128,7 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("set_cooldown", self.set_cooldown))
         self.app.add_handler(CommandHandler("set_scan_interval", self.set_scan_interval))
         self.app.add_handler(CommandHandler("daily_report", self.daily_report))
+        self.app.add_handler(CommandHandler("export", self.export))
         self.app.add_handler(CommandHandler("clear", self.clear_state))
         self.app.add_handler(CommandHandler("alerts", self.show_alerts))
         self.app.add_handler(CommandHandler("cancel", self.cancel))
@@ -388,9 +394,11 @@ class RevivalDetectorBot:
             "🎯 *Commands:*\n"
             "/settings - Adjust detection parameters\n"
             "/scan - Scan for revival candidates now\n"
+            "/token <address> - Full token card\n"
             "/status - Bot health and counters\n"
             "/ready - Alert-ready tokens only\n"
             "/watchlist - All monitored tokens\n"
+            "/export - Export watchlist CSV\n"
             "/why <address> - Explain why token is not ready\n"
             "/chart <address> - Show chart and buy buttons\n"
             "/monitor - View monitored tokens\n"
@@ -442,9 +450,11 @@ class RevivalDetectorBot:
             "/start - Show main menu\n"
             "/settings - Configure detection parameters\n"
             "/scan - Scan for revival candidates now\n"
+            "/token <address> - Full token card\n"
             "/status - Bot health and counters\n"
             "/ready - Show only alert-ready tokens\n"
             "/watchlist - Show all monitored tokens\n"
+            "/export - Export watchlist CSV\n"
             "/why <address> - Explain why token is not alert-ready\n"
             "/chart <address> - Show chart and buy buttons\n"
             "/monitor - View currently monitored tokens\n"
@@ -581,6 +591,67 @@ class RevivalDetectorBot:
             reply_markup=keyboard,
             disable_web_page_preview=True
         )
+
+    async def token_detail(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        token_id = self._token_address_from_args(context)
+        if not token_id:
+            await self._send_text(update, context, "Use: /token <address_or_symbol>")
+            return
+
+        address, token = self._find_token(token_id)
+        if not token:
+            address = token_id
+            token = await self.api_client.fetch_token_details(address) or {}
+            if token:
+                token.update(await self.api_client.fetch_dex_paid_status(address))
+                score, reasons, gaps = self.api_client._score_revival_candidate(token)
+                token.update({
+                    'revival_score': score,
+                    'signal_reasons': reasons,
+                    'data_gaps': gaps,
+                })
+                if self.api_client._meets_basic_revival_criteria(token):
+                    token.update(await self.api_client.fetch_ath_data(token))
+                    token['alert_ready'] = self.api_client.has_confirmed_ath_revival(token)
+                    token['signal_grade'] = self.api_client.signal_grade(token)
+                    self.monitored_tokens[address] = token
+                    self._save_state()
+
+        if not token:
+            await self._send_text(update, context, "Token not found from APIs.")
+            return
+
+        if not token.get('ath_available') and not token.get('ath_error'):
+            token.update(await self.api_client.fetch_ath_data(token))
+            token['alert_ready'] = self.api_client.has_confirmed_ath_revival(token)
+            token['signal_grade'] = self.api_client.signal_grade(token)
+            self._save_state()
+
+        reasons = ', '.join(token.get('signal_reasons', [])[:5]) or 'none'
+        not_ready = "; ".join(self._not_ready_reasons(token))
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("Chart", url=token.get('url') or f"https://dexscreener.com/solana/{address}"),
+                InlineKeyboardButton("Buy", url=f"https://pump.fun/{address}")
+            ]
+        ])
+        message = (
+            f"Token: {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n"
+            f"Address: {address}\n\n"
+            f"Status: {self._token_status(token)}\n"
+            f"Grade: {self._grade_token(token)}\n"
+            f"Score: {token.get('revival_score', 0):.0f}/100\n"
+            f"Reasons: {reasons}\n\n"
+            f"Price: ${token.get('price', 0):,.8f}\n"
+            f"ATH MC: {self._format_money(token.get('ath_market_cap'))}\n"
+            f"Drop: {self._format_percent(token.get('drop_from_ath'))}\n"
+            f"Volume 24h: {self._format_money(token.get('volume_24h'))}\n"
+            f"Liquidity: {self._format_money(token.get('liquidity'))}\n"
+            f"Buys/Sells: {token.get('buys_24h', 0):.0f}/{token.get('sells_24h', 0):.0f}\n"
+            f"Buy ratio: {token.get('buy_sell_ratio', 0):.2f}\n\n"
+            f"Why: {not_ready}"
+        )
+        await self._send_text(update, context, message, reply_markup=keyboard, disable_web_page_preview=True)
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         ready_count = sum(1 for token in self.monitored_tokens.values() if self.api_client.has_confirmed_ath_revival(token))
@@ -791,6 +862,19 @@ class RevivalDetectorBot:
 
     async def daily_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await self._send_text(update, context, self._build_daily_report())
+
+    async def export(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        fmt = context.args[0].lower() if context.args else "csv"
+        if fmt not in {"csv", "json"}:
+            await self._send_text(update, context, "Use: /export or /export json")
+            return
+        path = export_watchlist(self.monitored_tokens, EXPORT_DIR, fmt)
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if not chat_id:
+            await self._send_text(update, context, f"Export saved: {path}")
+            return
+        with path.open("rb") as handle:
+            await context.bot.send_document(chat_id=chat_id, document=handle, filename=path.name)
 
     def _build_daily_report(self) -> str:
         ready_tokens = [
@@ -1209,7 +1293,24 @@ class RevivalDetectorBot:
                         self._save_state()
 
                 # Check each monitored token for revival patterns
-                for address, token in list(self.monitored_tokens.items()):
+                for index, (address, token) in enumerate(list(self.monitored_tokens.items())):
+                    if index < self.refresh_existing_limit:
+                        refreshed = await self.api_client.fetch_token_details(address)
+                        if refreshed:
+                            token.update(refreshed)
+                            token.update(await self.api_client.fetch_dex_paid_status(address))
+                            score, reasons, gaps = self.api_client._score_revival_candidate(token)
+                            token.update({
+                                'revival_score': score,
+                                'signal_reasons': reasons,
+                                'data_gaps': gaps,
+                            })
+                            if self.api_client._meets_basic_revival_criteria(token):
+                                token.pop('ath_error', None)
+                                token.update(await self.api_client.fetch_ath_data(token))
+                            token['alert_ready'] = self.api_client.has_confirmed_ath_revival(token)
+                            token['signal_grade'] = self.api_client.signal_grade(token)
+
                     activity = await self.api_client.monitor_token_activity(address)
                     historical = await self.api_client.fetch_historical_prices(address)
 
