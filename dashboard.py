@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Local web dashboard for Revival Detector."""
+"""Local live web dashboard for Revival Detector."""
 
 import argparse
+import asyncio
 import json
 import mimetypes
 from pathlib import Path
+
 from aiohttp import web
 
 
@@ -23,6 +25,13 @@ def load_state():
         return {}
 
 
+def _num(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def token_ready(token):
     return bool(
         token.get("ath_available") is True
@@ -35,13 +44,6 @@ def token_grade(token):
     return token.get("signal_grade") or "C"
 
 
-def _num(value):
-    try:
-        return float(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
 def _chart_path_for(address):
     safe = "".join(ch for ch in address if ch.isalnum())[:48] or "chart"
     for name in (f"{safe}_candles.png", f"{safe}.png"):
@@ -51,40 +53,113 @@ def _chart_path_for(address):
     return None
 
 
-async def index(_request):
-    return web.Response(text=HTML, content_type="text/html")
-
-
-async def api_state(_request):
+def build_state_payload():
     state = load_state()
     tokens = []
     for address, token in (state.get("monitored_tokens") or {}).items():
-        item = dict(token)
-        item["address"] = item.get("address") or address
+        token_address = token.get("address") or address
+        item = {
+            "address": token_address,
+            "symbol": token.get("symbol"),
+            "name": token.get("name"),
+            "url": token.get("url"),
+            "timestamp": token.get("timestamp"),
+            "ath_available": token.get("ath_available"),
+            "ath_market_cap": token.get("ath_market_cap"),
+            "drop_from_ath": token.get("drop_from_ath"),
+            "revival_score": token.get("revival_score"),
+            "signal_grade": token.get("signal_grade"),
+            "signal_reasons": token.get("signal_reasons") or [],
+            "price": token.get("price"),
+            "market_cap": token.get("market_cap"),
+            "volume_1h": token.get("volume_1h"),
+            "volume_6h": token.get("volume_6h"),
+            "volume_24h": token.get("volume_24h"),
+            "liquidity": token.get("liquidity"),
+            "buys_24h": token.get("buys_24h"),
+            "sells_24h": token.get("sells_24h"),
+            "holders": token.get("holders"),
+            "largest_whale_percent": token.get("largest_whale_percent"),
+        }
         item["ready"] = token_ready(item)
         item["signal_grade"] = token_grade(item)
-        chart_name = _chart_path_for(item["address"])
+        chart_name = _chart_path_for(token_address)
         item["local_chart_url"] = f"/charts/{chart_name}" if chart_name else ""
         tokens.append(item)
 
+    grade_rank = {"A+": 4, "A": 3, "B": 2, "C": 1}
     tokens.sort(
         key=lambda item: (
             item.get("ready", False),
-            {"A+": 4, "A": 3, "B": 2, "C": 1}.get(item.get("signal_grade"), 0),
+            grade_rank.get(item.get("signal_grade"), 0),
             _num(item.get("revival_score")),
             _num(item.get("volume_24h")),
         ),
         reverse=True,
     )
 
-    return web.json_response({
+    alerts = []
+    for alert in (state.get("alerts") or [])[:60]:
+        alerts.append({
+            "symbol": alert.get("symbol"),
+            "name": alert.get("name"),
+            "address": alert.get("address"),
+            "alert_time": alert.get("alert_time"),
+            "revival_score": alert.get("revival_score"),
+            "volume_24h": alert.get("volume_24h"),
+        })
+    return {
         "version": state.get("version"),
         "last_scan_at": state.get("last_scan_at"),
         "last_scan_found": state.get("last_scan_found", 0),
         "last_scan_ready": state.get("last_scan_ready", 0),
         "tokens": tokens,
-        "alerts": state.get("alerts") or [],
-    })
+        "alerts": alerts,
+        "summary": {
+            "watchlist": len(tokens),
+            "ready": sum(1 for token in tokens if token.get("ready")),
+            "strong": sum(1 for token in tokens if token.get("signal_grade") in {"A+", "A"}),
+            "with_charts": sum(1 for token in tokens if token.get("local_chart_url")),
+            "alerts": len(alerts),
+        },
+    }
+
+
+async def index(_request):
+    return web.Response(text=HTML, content_type="text/html")
+
+
+async def api_state(_request):
+    return web.json_response(build_state_payload())
+
+
+async def api_stream(_request):
+    response = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await response.prepare(_request)
+
+    last_payload = ""
+    try:
+        while True:
+            payload = json.dumps(build_state_payload(), separators=(",", ":"))
+            try:
+                if payload != last_payload:
+                    await response.write(f"data: {payload}\n\n".encode())
+                    last_payload = payload
+                else:
+                    await response.write(b": live\n\n")
+            except (ConnectionResetError, BrokenPipeError, RuntimeError):
+                return response
+            await asyncio.sleep(3)
+    except asyncio.CancelledError:
+        return response
 
 
 async def chart_file(request):
@@ -93,7 +168,13 @@ async def chart_file(request):
     if CHART_DIR.resolve() not in path.parents or not path.exists():
         raise web.HTTPNotFound()
     content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    return web.FileResponse(path, headers={"Content-Type": content_type})
+    return web.FileResponse(
+        path,
+        headers={
+            "Content-Type": content_type,
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 HTML = r"""<!doctype html>
@@ -101,142 +182,364 @@ HTML = r"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Revival Detector</title>
+  <title>Revival Detector Live</title>
   <style>
     :root {
       color-scheme: dark;
-      --bg: #080d17;
-      --panel: #0d1422;
-      --panel-2: #111b2d;
-      --line: #26354f;
-      --text: #e5edf7;
-      --muted: #93a4bb;
-      --green: #16c784;
-      --red: #f85149;
-      --blue: #5c8dff;
-      --amber: #f4b740;
+      --bg: #07090d;
+      --surface: #0c1118;
+      --surface-2: #111822;
+      --surface-3: #172130;
+      --line: #263244;
+      --text: #edf3fb;
+      --muted: #91a0b4;
+      --green: #18c98b;
+      --green-soft: rgba(24, 201, 139, .12);
+      --red: #ef5350;
+      --red-soft: rgba(239, 83, 80, .13);
+      --amber: #f3b43f;
+      --blue: #58a6ff;
+      --violet: #b48cff;
     }
+
     * { box-sizing: border-box; }
+    html, body { min-height: 100%; }
     body {
       margin: 0;
-      background: var(--bg);
+      background:
+        linear-gradient(180deg, rgba(17, 24, 34, .78), rgba(7, 9, 13, 0) 260px),
+        var(--bg);
       color: var(--text);
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       font-size: 14px;
+      letter-spacing: 0;
     }
+
     header {
-      height: 64px;
-      display: flex;
+      height: 68px;
+      display: grid;
+      grid-template-columns: minmax(220px, 1fr) auto;
+      gap: 16px;
       align-items: center;
-      justify-content: space-between;
-      padding: 0 22px;
+      padding: 0 20px;
       border-bottom: 1px solid var(--line);
-      background: #0a101c;
+      background: rgba(7, 9, 13, .92);
+      backdrop-filter: blur(16px);
       position: sticky;
       top: 0;
-      z-index: 5;
+      z-index: 10;
     }
-    h1 { font-size: 18px; margin: 0; letter-spacing: 0; }
-    .meta { color: var(--muted); font-size: 12px; }
-    .layout {
+
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 18px; font-weight: 760; }
+    h2 { font-size: 17px; font-weight: 740; }
+    h3 { font-size: 13px; color: var(--muted); font-weight: 650; text-transform: uppercase; }
+    a { color: inherit; text-decoration: none; }
+
+    .brand {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      min-width: 0;
+    }
+    .logo {
+      width: 36px;
+      height: 36px;
+      border: 1px solid rgba(24, 201, 139, .5);
+      border-radius: 8px;
       display: grid;
-      grid-template-columns: 1fr 390px;
-      min-height: calc(100vh - 64px);
+      place-items: center;
+      color: var(--green);
+      background: radial-gradient(circle at 50% 35%, rgba(24, 201, 139, .24), rgba(17, 24, 34, .95) 70%);
+      font-weight: 900;
+      font-size: 18px;
     }
-    main { padding: 18px; min-width: 0; }
-    aside {
-      border-left: 1px solid var(--line);
-      background: var(--panel);
+    .subline {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 3px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .statusbar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: rgba(17, 24, 34, .85);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--red);
+      box-shadow: 0 0 0 0 rgba(239, 83, 80, .35);
+    }
+    .connected .dot {
+      background: var(--green);
+      animation: pulse 1.6s ease-out infinite;
+    }
+
+    .shell {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 430px;
+      min-height: calc(100vh - 68px);
+    }
+    main {
       padding: 18px;
       min-width: 0;
     }
+    aside {
+      min-width: 0;
+      border-left: 1px solid var(--line);
+      background: rgba(12, 17, 24, .9);
+      padding: 18px;
+      position: sticky;
+      top: 68px;
+      height: calc(100vh - 68px);
+      overflow: auto;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(120px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .stat {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: linear-gradient(180deg, rgba(23, 33, 48, .78), rgba(12, 17, 24, .92));
+      padding: 12px;
+      min-height: 74px;
+    }
+    .stat span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 7px;
+    }
+    .stat b {
+      display: block;
+      font-size: 23px;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+    .stat small {
+      display: block;
+      margin-top: 7px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
     .toolbar {
       display: flex;
       gap: 8px;
       align-items: center;
-      margin-bottom: 14px;
       flex-wrap: wrap;
+      margin-bottom: 12px;
     }
     input, select, button {
       height: 34px;
       border: 1px solid var(--line);
-      background: var(--panel-2);
+      background: var(--surface-2);
       color: var(--text);
-      border-radius: 6px;
+      border-radius: 7px;
       padding: 0 10px;
       font: inherit;
+      outline: 0;
     }
-    input { min-width: 240px; }
+    input { min-width: min(310px, 100%); }
     button { cursor: pointer; }
-    button.active { border-color: var(--blue); color: white; }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(120px, 1fr));
-      gap: 10px;
-      margin-bottom: 14px;
+    button.active, button:hover {
+      border-color: rgba(24, 201, 139, .72);
+      color: var(--green);
     }
-    .stat {
-      border: 1px solid var(--line);
-      background: var(--panel);
-      border-radius: 8px;
-      padding: 12px;
-    }
-    .stat b { display: block; font-size: 20px; margin-top: 4px; }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      background: var(--panel);
+
+    .board {
       border: 1px solid var(--line);
       border-radius: 8px;
+      background: rgba(12, 17, 24, .92);
       overflow: hidden;
     }
+    .table-wrap { overflow: auto; max-height: calc(100vh - 250px); }
+    table {
+      width: 100%;
+      min-width: 850px;
+      border-collapse: collapse;
+    }
     th, td {
-      padding: 9px 10px;
-      border-bottom: 1px solid var(--line);
+      padding: 10px;
+      border-bottom: 1px solid rgba(38, 50, 68, .8);
       text-align: left;
       white-space: nowrap;
+      font-variant-numeric: tabular-nums;
     }
     th {
       color: var(--muted);
-      font-weight: 600;
-      background: #0b1320;
+      font-weight: 650;
+      font-size: 12px;
+      background: #0a0f16;
       position: sticky;
-      top: 64px;
+      top: 0;
       z-index: 2;
     }
-    tr { cursor: pointer; }
-    tr:hover { background: #132036; }
-    .grade {
+    tr {
+      cursor: pointer;
+      transition: background .16s ease, box-shadow .16s ease;
+    }
+    tr:hover { background: rgba(88, 166, 255, .08); }
+    tr.selected {
+      background: rgba(24, 201, 139, .08);
+      box-shadow: inset 3px 0 0 var(--green);
+    }
+    tr.is-new {
+      animation: rowFlash 2.2s ease-out 1;
+    }
+    .token-cell {
+      display: grid;
+      grid-template-columns: 34px minmax(0, 1fr);
+      gap: 10px;
+      align-items: center;
+    }
+    .avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      display: grid;
+      place-items: center;
+      background: var(--surface-3);
+      color: var(--green);
+      font-weight: 800;
+    }
+    .token-main {
+      min-width: 0;
+    }
+    .token-name {
+      display: block;
+      max-width: 260px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      margin-top: 3px;
+    }
+    .grade, .status {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 30px;
-      height: 22px;
-      border-radius: 5px;
-      font-weight: 700;
-      background: #1b2a44;
+      min-width: 34px;
+      height: 23px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: rgba(23, 33, 48, .9);
+      font-weight: 760;
+      font-size: 12px;
     }
-    .grade.ap, .grade.a { color: var(--green); }
-    .grade.b { color: var(--amber); }
-    .ready { color: var(--green); }
-    .watch { color: var(--muted); }
-    .num { font-variant-numeric: tabular-nums; }
-    .detail-title {
+    .grade.ap, .grade.a { color: var(--green); border-color: rgba(24, 201, 139, .38); }
+    .grade.b { color: var(--amber); border-color: rgba(243, 180, 63, .38); }
+    .status.ready {
+      color: var(--green);
+      background: var(--green-soft);
+      border-color: rgba(24, 201, 139, .45);
+    }
+    .status.watch { color: var(--muted); }
+    .positive { color: var(--green); }
+    .negative { color: var(--red); }
+    .muted { color: var(--muted); }
+
+    .detail-head {
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
     }
-    .detail-title h2 { margin: 0; font-size: 18px; }
-    .chart {
+    .detail-title {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      min-width: 0;
+    }
+    .detail-title h2 {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      max-width: 250px;
+    }
+    .detail-address {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 3px;
+    }
+    .chart-shell {
       width: 100%;
       aspect-ratio: 5 / 3;
       border: 1px solid var(--line);
       border-radius: 8px;
-      background: #090f1a;
-      object-fit: contain;
+      background:
+        linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px),
+        #070b10;
+      background-size: 100% 25%, 12.5% 100%, auto;
+      position: relative;
+      overflow: hidden;
       margin-bottom: 12px;
+    }
+    .chart-img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      position: relative;
+      z-index: 1;
+    }
+    .no-chart {
+      height: 100%;
+      display: grid;
+      place-items: center;
+      color: var(--muted);
+      font-size: 13px;
+      position: relative;
+      z-index: 1;
+    }
+    .live-sweep {
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 2px;
+      background: linear-gradient(180deg, transparent, rgba(24, 201, 139, .9), transparent);
+      box-shadow: 0 0 22px rgba(24, 201, 139, .5);
+      z-index: 2;
+      animation: sweep 4.5s linear infinite;
+      pointer-events: none;
+    }
+    .price-line {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 50%;
+      height: 1px;
+      background: repeating-linear-gradient(90deg, rgba(88,166,255,.55), rgba(88,166,255,.55) 8px, transparent 8px, transparent 14px);
+      z-index: 2;
+      opacity: .55;
+      pointer-events: none;
+      animation: breathe 2s ease-in-out infinite;
     }
     .kv {
       display: grid;
@@ -246,54 +549,131 @@ HTML = r"""<!doctype html>
     }
     .kv div {
       border: 1px solid var(--line);
-      border-radius: 6px;
-      padding: 8px;
-      background: var(--panel-2);
+      border-radius: 7px;
+      padding: 9px;
+      background: rgba(17, 24, 34, .9);
+      min-width: 0;
+      font-variant-numeric: tabular-nums;
     }
-    .kv span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 3px; }
-    .links { display: flex; gap: 8px; flex-wrap: wrap; }
-    a {
-      color: var(--text);
-      text-decoration: none;
+    .kv span {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .reasons {
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+    .links {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .links a {
+      height: 34px;
       border: 1px solid var(--line);
-      background: var(--panel-2);
-      border-radius: 6px;
-      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--surface-2);
+      display: grid;
+      place-items: center;
+      color: var(--text);
+      font-size: 12px;
     }
-    .alerts {
-      margin-top: 18px;
+    .links a.buy {
+      color: #06100c;
+      background: var(--green);
+      border-color: var(--green);
+      font-weight: 800;
+    }
+    .side-section {
       border-top: 1px solid var(--line);
       padding-top: 14px;
+      margin-top: 14px;
     }
-    .alert-item {
-      padding: 8px 0;
-      border-bottom: 1px solid var(--line);
+    .feed, .alerts { display: grid; gap: 8px; }
+    .feed-item, .alert-item {
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: rgba(17, 24, 34, .78);
+      padding: 9px;
       color: var(--muted);
+      font-size: 12px;
     }
-    @media (max-width: 980px) {
-      .layout { grid-template-columns: 1fr; }
-      aside { border-left: 0; border-top: 1px solid var(--line); }
+    .feed-item b, .alert-item b { color: var(--text); }
+    .feed-item.hot { border-color: rgba(24, 201, 139, .38); background: var(--green-soft); }
+
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(24, 201, 139, .4); }
+      100% { box-shadow: 0 0 0 8px rgba(24, 201, 139, 0); }
+    }
+    @keyframes sweep {
+      from { transform: translateX(-4px); }
+      to { transform: translateX(430px); }
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: .35; }
+      50% { opacity: .75; }
+    }
+    @keyframes rowFlash {
+      0% { background: rgba(24, 201, 139, .3); }
+      100% { background: transparent; }
+    }
+
+    @media (max-width: 1180px) {
+      .shell { grid-template-columns: 1fr; }
+      aside {
+        position: static;
+        height: auto;
+        border-left: 0;
+        border-top: 1px solid var(--line);
+      }
+      .chart-shell { max-height: 520px; }
+    }
+    @media (max-width: 820px) {
+      header {
+        height: auto;
+        grid-template-columns: 1fr;
+        padding: 12px;
+      }
+      .statusbar { justify-content: flex-start; }
       .stats { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
-      th:nth-child(5), td:nth-child(5), th:nth-child(6), td:nth-child(6) { display: none; }
+      main, aside { padding: 12px; }
+      .table-wrap { max-height: none; }
+      .kv { grid-template-columns: 1fr; }
+      .links { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
   <header>
-    <div>
-      <h1>Revival Detector</h1>
-      <div class="meta" id="meta">Loading...</div>
+    <div class="brand">
+      <div class="logo">R</div>
+      <div>
+        <h1>Revival Detector Live</h1>
+        <div class="subline" id="meta">Connecting to monitor...</div>
+      </div>
     </div>
-    <button id="refresh">Refresh</button>
+    <div class="statusbar">
+      <div class="pill" id="streamPill"><span class="dot"></span><span id="streamText">offline</span></div>
+      <div class="pill">Last scan <b id="lastScan">-</b></div>
+      <button id="refresh">Refresh</button>
+    </div>
   </header>
-  <div class="layout">
+
+  <div class="shell">
     <main>
       <section class="stats">
-        <div class="stat">Watchlist <b id="statTokens">0</b></div>
-        <div class="stat">Ready <b id="statReady">0</b></div>
-        <div class="stat">A/A+ <b id="statA">0</b></div>
-        <div class="stat">Alerts <b id="statAlerts">0</b></div>
+        <div class="stat"><span>Watchlist</span><b id="statTokens">0</b><small>all monitored tokens</small></div>
+        <div class="stat"><span>Ready</span><b id="statReady">0</b><small>ATH 100K+ and drop 70%+</small></div>
+        <div class="stat"><span>A / A+</span><b id="statA">0</b><small>strongest signals</small></div>
+        <div class="stat"><span>Charts</span><b id="statCharts">0</b><small>local chart attached</small></div>
+        <div class="stat"><span>Alerts</span><b id="statAlerts">0</b><small>sent to Telegram</small></div>
       </section>
+
       <section class="toolbar">
         <input id="search" placeholder="Search symbol, name, address" />
         <select id="grade">
@@ -304,62 +684,155 @@ HTML = r"""<!doctype html>
           <option value="C">C</option>
         </select>
         <button id="onlyReady">Ready</button>
+        <button id="withCharts">Charts</button>
         <button id="clearFilters">Clear</button>
       </section>
-      <table>
-        <thead>
-          <tr>
-            <th>Token</th>
-            <th>Grade</th>
-            <th>Status</th>
-            <th>Score</th>
-            <th>ATH MC</th>
-            <th>Drop</th>
-            <th>Vol 24h</th>
-            <th>B/S</th>
-          </tr>
-        </thead>
-        <tbody id="rows"></tbody>
-      </table>
+
+      <section class="board">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Token</th>
+                <th>Grade</th>
+                <th>Status</th>
+                <th>Score</th>
+                <th>ATH MC</th>
+                <th>Drop</th>
+                <th>Vol 24h</th>
+                <th>Liq</th>
+                <th>B/S</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
     </main>
+
     <aside>
       <div id="detail"></div>
-      <section class="alerts">
-        <h2>Recent Alerts</h2>
-        <div id="alerts"></div>
+
+      <section class="side-section">
+        <h3>Live Feed</h3>
+        <div class="feed" id="feed"></div>
+      </section>
+
+      <section class="side-section">
+        <h3>Recent Alerts</h3>
+        <div class="alerts" id="alerts"></div>
       </section>
     </aside>
   </div>
 
   <script>
-    let state = { tokens: [], alerts: [] };
+    let state = { tokens: [], alerts: [], summary: {} };
     let selected = null;
     let readyOnly = false;
+    let chartsOnly = false;
+    let knownTokens = new Set();
+    let newTokens = new Set();
+    let feed = [];
+    let eventSource = null;
+    let chartVersion = Date.now();
 
     const $ = id => document.getElementById(id);
-    const money = n => {
+    const gradeClass = grade => String(grade || 'C').toLowerCase().replace('+', 'p');
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const shortAddr = a => a ? a.slice(0, 5) + '...' + a.slice(-4) : '';
+    const compact = n => {
       n = Number(n || 0);
       if (!n) return 'limited';
-      if (n >= 1_000_000) return '$' + (n / 1_000_000).toFixed(1) + 'M';
+      if (n >= 1_000_000_000) return '$' + (n / 1_000_000_000).toFixed(2) + 'B';
+      if (n >= 1_000_000) return '$' + (n / 1_000_000).toFixed(2) + 'M';
       if (n >= 1_000) return '$' + Math.round(n / 1_000) + 'K';
       return '$' + n.toFixed(0);
     };
     const pct = n => Number(n || 0) ? Number(n).toFixed(1) + '%' : 'limited';
-    const shortAddr = a => a ? a.slice(0, 5) + '...' + a.slice(-4) : '';
-    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const timeAgo = value => {
+      if (!value) return '-';
+      const then = new Date(value);
+      if (Number.isNaN(then.getTime())) return String(value);
+      const sec = Math.max(0, Math.floor((Date.now() - then.getTime()) / 1000));
+      if (sec < 60) return sec + 's ago';
+      const min = Math.floor(sec / 60);
+      if (min < 60) return min + 'm ago';
+      const hr = Math.floor(min / 60);
+      if (hr < 24) return hr + 'h ago';
+      return Math.floor(hr / 24) + 'd ago';
+    };
+
+    function applyState(next) {
+      const incoming = new Set((next.tokens || []).map(t => t.address));
+      if (knownTokens.size) {
+        for (const token of next.tokens || []) {
+          if (!knownTokens.has(token.address)) {
+            newTokens.add(token.address);
+            feed.unshift({
+              type: token.ready ? 'hot' : 'watch',
+              symbol: token.symbol || '???',
+              text: token.ready ? 'ready signal appeared' : 'new token added',
+              score: token.revival_score || 0,
+              time: new Date().toLocaleTimeString()
+            });
+          }
+        }
+      }
+      knownTokens = incoming;
+      feed = feed.slice(0, 8);
+      state = next;
+      chartVersion = Date.now();
+      if (!selected || !state.tokens.some(t => t.address === selected)) {
+        const preferred = state.tokens.find(t => t.local_chart_url) || state.tokens[0];
+        selected = preferred?.address || null;
+      }
+      render();
+      setTimeout(() => {
+        newTokens.clear();
+        renderRows();
+      }, 2400);
+    }
 
     async function load() {
       const res = await fetch('/api/state', { cache: 'no-store' });
-      state = await res.json();
-      selected = selected || state.tokens[0]?.address;
-      render();
+      applyState(await res.json());
+    }
+
+    function connectStream() {
+      if (!window.EventSource) {
+        setOffline('polling');
+        load();
+        setInterval(load, 5000);
+        return;
+      }
+
+      eventSource = new EventSource('/api/stream');
+      eventSource.onopen = () => setOnline();
+      eventSource.onmessage = event => {
+        setOnline();
+        applyState(JSON.parse(event.data));
+      };
+      eventSource.onerror = () => {
+        setOffline('reconnecting');
+      };
+    }
+
+    function setOnline() {
+      $('streamPill').classList.add('connected');
+      $('streamText').textContent = 'live stream';
+    }
+
+    function setOffline(text) {
+      $('streamPill').classList.remove('connected');
+      $('streamText').textContent = text || 'offline';
     }
 
     function filteredTokens() {
       const q = $('search').value.trim().toLowerCase();
       const grade = $('grade').value;
-      return state.tokens.filter(t => {
+      return (state.tokens || []).filter(t => {
         if (readyOnly && !t.ready) return false;
+        if (chartsOnly && !t.local_chart_url) return false;
         if (grade && t.signal_grade !== grade) return false;
         if (q) {
           const hay = [t.symbol, t.name, t.address].join(' ').toLowerCase();
@@ -370,73 +843,131 @@ HTML = r"""<!doctype html>
     }
 
     function render() {
-      $('meta').textContent = `${state.version || ''} · last scan ${state.last_scan_at || 'not yet'}`;
-      $('statTokens').textContent = state.tokens.length;
-      $('statReady').textContent = state.tokens.filter(t => t.ready).length;
-      $('statA').textContent = state.tokens.filter(t => t.signal_grade === 'A+' || t.signal_grade === 'A').length;
-      $('statAlerts').textContent = state.alerts.length;
-
-      const rows = filteredTokens();
-      $('rows').innerHTML = rows.map(t => `
-        <tr data-address="${esc(t.address)}">
-          <td><b>${esc(t.symbol || '???')}</b><br><span class="meta">${esc(t.name || 'Unknown')} · ${shortAddr(t.address)}</span></td>
-          <td><span class="grade ${String(t.signal_grade).toLowerCase().replace('+','p')}">${esc(t.signal_grade)}</span></td>
-          <td class="${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</td>
-          <td class="num">${Number(t.revival_score || 0).toFixed(0)}</td>
-          <td class="num">${money(t.ath_market_cap)}</td>
-          <td class="num">${pct(t.drop_from_ath)}</td>
-          <td class="num">${money(t.volume_24h)}</td>
-          <td class="num">${Number(t.buys_24h || 0).toFixed(0)}/${Number(t.sells_24h || 0).toFixed(0)}</td>
-        </tr>
-      `).join('');
-      document.querySelectorAll('tr[data-address]').forEach(row => {
-        row.onclick = () => { selected = row.dataset.address; renderDetail(); };
-      });
+      const summary = state.summary || {};
+      $('meta').textContent = `${state.version || 'local'} · found ${state.last_scan_found || 0}, ready ${state.last_scan_ready || 0}`;
+      $('lastScan').textContent = timeAgo(state.last_scan_at);
+      $('statTokens').textContent = summary.watchlist ?? state.tokens.length;
+      $('statReady').textContent = summary.ready ?? state.tokens.filter(t => t.ready).length;
+      $('statA').textContent = summary.strong ?? state.tokens.filter(t => t.signal_grade === 'A+' || t.signal_grade === 'A').length;
+      $('statCharts').textContent = summary.with_charts ?? state.tokens.filter(t => t.local_chart_url).length;
+      $('statAlerts').textContent = summary.alerts ?? state.alerts.length;
+      renderRows();
       renderDetail();
+      renderFeed();
       renderAlerts();
+    }
+
+    function renderRows() {
+      const rows = filteredTokens();
+      $('rows').innerHTML = rows.map(t => {
+        const isSelected = t.address === selected ? 'selected' : '';
+        const isNew = newTokens.has(t.address) ? 'is-new' : '';
+        return `
+          <tr class="${isSelected} ${isNew}" data-address="${esc(t.address)}">
+            <td>
+              <div class="token-cell">
+                <span class="avatar">${esc((t.symbol || '?').slice(0, 1))}</span>
+                <span class="token-main">
+                  <b>${esc(t.symbol || '???')}</b>
+                  <span class="token-name">${esc(t.name || 'Unknown')} · ${shortAddr(t.address)}</span>
+                </span>
+              </div>
+            </td>
+            <td><span class="grade ${gradeClass(t.signal_grade)}">${esc(t.signal_grade)}</span></td>
+            <td><span class="status ${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span></td>
+            <td>${Number(t.revival_score || 0).toFixed(0)}</td>
+            <td>${compact(t.ath_market_cap)}</td>
+            <td class="${Number(t.drop_from_ath || 0) >= 70 ? 'positive' : 'muted'}">${pct(t.drop_from_ath)}</td>
+            <td>${compact(t.volume_24h)}</td>
+            <td>${compact(t.liquidity)}</td>
+            <td>${Number(t.buys_24h || 0).toFixed(0)}/${Number(t.sells_24h || 0).toFixed(0)}</td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="9" class="muted">No tokens yet. Run /scan in Telegram.</td></tr>';
+
+      document.querySelectorAll('tr[data-address]').forEach(row => {
+        row.onclick = () => {
+          selected = row.dataset.address;
+          renderRows();
+          renderDetail();
+        };
+      });
     }
 
     function renderDetail() {
       const t = state.tokens.find(x => x.address === selected) || state.tokens[0];
       if (!t) {
-        $('detail').innerHTML = '<div class="meta">No tokens yet. Run /scan in Telegram.</div>';
+        $('detail').innerHTML = '<div class="muted">No token selected.</div>';
         return;
       }
       selected = t.address;
       const chart = t.local_chart_url
-        ? `<img class="chart" src="${esc(t.local_chart_url)}?v=${Date.now()}" alt="chart" />`
-        : `<div class="chart"></div>`;
+        ? `<img class="chart-img" src="${esc(t.local_chart_url)}?v=${chartVersion}" alt="${esc(t.symbol || 'token')} chart" />`
+        : `<div class="no-chart">Chart will appear after the bot renders candles</div>`;
+      const reasons = Array.isArray(t.signal_reasons) ? t.signal_reasons.join(', ') : (t.reason || '');
+
       $('detail').innerHTML = `
-        <div class="detail-title">
-          <h2>${esc(t.symbol || '???')} <span class="grade ${String(t.signal_grade).toLowerCase().replace('+','p')}">${esc(t.signal_grade)}</span></h2>
-          <span class="${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span>
+        <div class="detail-head">
+          <div class="detail-title">
+            <span class="avatar">${esc((t.symbol || '?').slice(0, 1))}</span>
+            <div>
+              <h2>${esc(t.symbol || '???')} <span class="grade ${gradeClass(t.signal_grade)}">${esc(t.signal_grade)}</span></h2>
+              <div class="detail-address">${shortAddr(t.address)} · ${esc(t.name || 'Unknown')}</div>
+            </div>
+          </div>
+          <span class="status ${t.ready ? 'ready' : 'watch'}">${t.ready ? 'ready' : 'watch'}</span>
         </div>
-        ${chart}
+
+        <div class="chart-shell">
+          ${chart}
+          <span class="price-line"></span>
+          <span class="live-sweep"></span>
+        </div>
+
         <div class="kv">
-          <div><span>ATH MC</span>${money(t.ath_market_cap)}</div>
-          <div><span>Drop</span>${pct(t.drop_from_ath)}</div>
-          <div><span>Volume 24h</span>${money(t.volume_24h)}</div>
-          <div><span>Liquidity</span>${money(t.liquidity)}</div>
+          <div><span>ATH MC</span>${compact(t.ath_market_cap)}</div>
+          <div><span>Drop from ATH</span>${pct(t.drop_from_ath)}</div>
+          <div><span>Volume 24h</span>${compact(t.volume_24h)}</div>
+          <div><span>Liquidity</span>${compact(t.liquidity)}</div>
           <div><span>Score</span>${Number(t.revival_score || 0).toFixed(0)}/100</div>
-          <div><span>Buys/Sells</span>${Number(t.buys_24h || 0).toFixed(0)}/${Number(t.sells_24h || 0).toFixed(0)}</div>
+          <div><span>Buys / Sells</span>${Number(t.buys_24h || 0).toFixed(0)} / ${Number(t.sells_24h || 0).toFixed(0)}</div>
+          <div><span>Holders</span>${t.holders ?? 'limited'}</div>
+          <div><span>Largest whale</span>${pct(t.largest_whale_percent)}</div>
         </div>
-        <p class="meta">${esc(t.name || '')}</p>
-        <p class="meta">${esc(t.address || '')}</p>
+
+        <p class="reasons">${esc(reasons || 'Waiting for stronger revival conditions.')}</p>
+
         <div class="links">
-          ${t.url ? `<a href="${esc(t.url)}" target="_blank">Chart</a>` : ''}
-          <a href="https://pump.fun/${esc(t.address)}" target="_blank">Buy</a>
+          ${t.url ? `<a href="${esc(t.url)}" target="_blank">DEX</a>` : `<a href="https://dexscreener.com/solana/${esc(t.address)}" target="_blank">DEX</a>`}
+          <a class="buy" href="https://pump.fun/${esc(t.address)}" target="_blank">Buy</a>
           <a href="https://solscan.io/token/${esc(t.address)}" target="_blank">Solscan</a>
         </div>
       `;
     }
 
+    function renderFeed() {
+      const live = feed.length ? feed : (state.tokens || []).slice(0, 6).map(t => ({
+        type: t.ready ? 'hot' : 'watch',
+        symbol: t.symbol || '???',
+        text: t.ready ? 'ready on watchlist' : 'being monitored',
+        score: t.revival_score || 0,
+        time: timeAgo(state.last_scan_at)
+      }));
+      $('feed').innerHTML = live.map(item => `
+        <div class="feed-item ${item.type === 'hot' ? 'hot' : ''}">
+          <b>${esc(item.symbol)}</b> · ${esc(item.text)}
+          <br>score ${Number(item.score || 0).toFixed(0)} · ${esc(item.time || '')}
+        </div>
+      `).join('') || '<div class="feed-item">Waiting for tokens...</div>';
+    }
+
     function renderAlerts() {
-      $('alerts').innerHTML = state.alerts.slice(0, 12).map(a => `
+      $('alerts').innerHTML = (state.alerts || []).slice(0, 10).map(a => `
         <div class="alert-item">
           <b>${esc(a.symbol || '???')}</b> · score ${Number(a.revival_score || 0).toFixed(0)}
-          <br>${money(a.volume_24h)} · ${esc(a.alert_time || '')}
+          <br>${compact(a.volume_24h)} · ${esc(a.alert_time || '')}
         </div>
-      `).join('') || '<div class="meta">No alerts yet</div>';
+      `).join('') || '<div class="alert-item">No alerts yet</div>';
     }
 
     $('refresh').onclick = load;
@@ -447,16 +978,23 @@ HTML = r"""<!doctype html>
       $('onlyReady').classList.toggle('active', readyOnly);
       render();
     };
+    $('withCharts').onclick = () => {
+      chartsOnly = !chartsOnly;
+      $('withCharts').classList.toggle('active', chartsOnly);
+      render();
+    };
     $('clearFilters').onclick = () => {
       $('search').value = '';
       $('grade').value = '';
       readyOnly = false;
+      chartsOnly = false;
       $('onlyReady').classList.remove('active');
+      $('withCharts').classList.remove('active');
       render();
     };
 
+    connectStream();
     load();
-    setInterval(load, 15000);
   </script>
 </body>
 </html>
@@ -472,6 +1010,7 @@ def main():
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/api/state", api_state)
+    app.router.add_get("/api/stream", api_stream)
     app.router.add_get("/charts/{name}", chart_file)
     web.run_app(app, host=args.host, port=args.port)
 
