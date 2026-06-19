@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 
 from api_client import APIClient
-from chart_renderer import render_candlestick_chart
+from chart_renderer import render_candlestick_chart, render_pnl_card
 from exporter import export_watchlist
 from storage import StateStorage
 
@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-paper-alert-snapshot"
+APP_VERSION = "revival-detector-fix-2026-06-19-paper-pnl-cards"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -85,6 +85,7 @@ class RevivalDetectorBot:
         self.alert_snapshots: Dict[str, Dict] = {}
         self.alert_cooldown_seconds = int(os.getenv('ALERT_COOLDOWN', '3600'))
         self.scan_interval_seconds = int(os.getenv('SCAN_INTERVAL', '300'))
+        self.paper_trade_size = float(os.getenv('PAPER_TRADE_SIZE', '1000'))
         self.max_monitored_tokens = int(os.getenv('MAX_MONITORED_TOKENS', '1000'))
         self.started_at = datetime.utcnow()
         self.last_scan_at = None
@@ -129,6 +130,7 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("set_buy_ratio", self.set_buy_ratio))
         self.app.add_handler(CommandHandler("set_cooldown", self.set_cooldown))
         self.app.add_handler(CommandHandler("set_scan_interval", self.set_scan_interval))
+        self.app.add_handler(CommandHandler("set_paper_size", self.set_paper_size))
         self.app.add_handler(CommandHandler("daily_report", self.daily_report))
         self.app.add_handler(CommandHandler("export", self.export))
         self.app.add_handler(CommandHandler("clear", self.clear_state))
@@ -253,7 +255,7 @@ class RevivalDetectorBot:
                 return value
         return 0
 
-    def _record_paper_trade(self, address: str, token: Dict, alert_time: str):
+    def _record_paper_trade(self, address: str, token: Dict, alert_time: str, report_enabled: bool = True):
         entry = self._token_trade_price(token)
         if not entry:
             return
@@ -267,6 +269,7 @@ class RevivalDetectorBot:
             'name': token.get('name'),
             'entry_time': alert_time,
             'entry_price': entry,
+            'paper_size': self.paper_trade_size,
             'current_price': entry,
             'current_pnl': 0,
             'pnl_1h': None,
@@ -281,6 +284,9 @@ class RevivalDetectorBot:
             'liquidity': token.get('liquidity'),
             'buys_24h': token.get('buys_24h'),
             'sells_24h': token.get('sells_24h'),
+            'report_enabled': report_enabled,
+            'pnl_1h_report_sent': False,
+            'pnl_6h_report_sent': False,
             'url': token.get('url') or f"https://dexscreener.com/solana/{address}",
         })
         self.paper_journal = self.paper_journal[:200]
@@ -290,7 +296,7 @@ class RevivalDetectorBot:
             address = alert.get('address')
             alert_time = alert.get('alert_time')
             if address and alert_time:
-                self._record_paper_trade(address, alert, alert_time)
+                self._record_paper_trade(address, alert, alert_time, report_enabled=False)
 
     def _hydrate_paper_alert_snapshot(self):
         alert_by_id = {
@@ -314,6 +320,10 @@ class RevivalDetectorBot:
             alert = alert_by_id.get(trade.get('id')) or self.monitored_tokens.get(trade.get('address')) or {}
             if not alert:
                 continue
+            trade.setdefault('paper_size', self.paper_trade_size)
+            trade.setdefault('report_enabled', False)
+            trade.setdefault('pnl_1h_report_sent', False)
+            trade.setdefault('pnl_6h_report_sent', False)
             for field in fields:
                 if not trade.get(field) and alert.get(field) is not None:
                     if field == 'grade':
@@ -383,6 +393,7 @@ class RevivalDetectorBot:
         grade = trade.get('grade') or 'C'
         score = self.api_client._to_float(trade.get('revival_score'), 0)
         entry_price = self.api_client._to_float(trade.get('entry_price'), 0)
+        paper_size = self.api_client._to_float(trade.get('paper_size'), self.paper_trade_size)
         current = self._format_pnl(trade.get('current_pnl'))
         pnl_1h = self._format_pnl(trade.get('pnl_1h'))
         pnl_6h = self._format_pnl(trade.get('pnl_6h'))
@@ -394,11 +405,63 @@ class RevivalDetectorBot:
         return (
             f"{index}. {symbol} [{grade}] score {score:.0f}\n"
             f"   Alert: {reasons}\n"
-            f"   Entry: {self._format_entry_price(entry_price)} | ATH: {self._format_money(trade.get('ath_market_cap'))} | Drop: {self._format_percent(trade.get('drop_from_ath'))}\n"
+            f"   Size: {self._format_money(paper_size)} | Entry: {self._format_entry_price(entry_price)}\n"
+            f"   ATH: {self._format_money(trade.get('ath_market_cap'))} | Drop: {self._format_percent(trade.get('drop_from_ath'))}\n"
             f"   Vol: {self._format_money(trade.get('volume_24h'))} | Liq: {self._format_money(trade.get('liquidity'))} | B/S: {buys:.0f}/{sells:.0f}\n"
             f"   Now: {current} | 1h: {pnl_1h} | 6h: {pnl_6h}\n"
             f"   Status: {status} | Time: {entry_time}"
         )
+
+    def _render_paper_pnl_card(self, trade: Dict, horizon: str):
+        safe_id = "".join(ch for ch in str(trade.get('id') or trade.get('address') or 'paper') if ch.isalnum())[:64]
+        output_path = CHART_DIR / f"paper_{safe_id}_{horizon}.png"
+        return render_pnl_card(
+            trade,
+            self.api_client._to_float(trade.get('paper_size'), self.paper_trade_size),
+            horizon,
+            str(output_path)
+        )
+
+    def _paper_report_caption(self, trade: Dict, horizon: str) -> str:
+        pnl = self.api_client._to_float(trade.get(f'pnl_{horizon}'), 0)
+        paper_size = self.api_client._to_float(trade.get('paper_size'), self.paper_trade_size)
+        pnl_usd = paper_size * pnl / 100
+        return (
+            f"📒 Paper PnL {horizon.upper()}\n\n"
+            f"{trade.get('symbol', '???')} [{trade.get('grade', 'C')}]\n"
+            f"Virtual entry: {self._format_money(paper_size)}\n"
+            f"Result: {pnl:+.1f}% ({pnl_usd:+.2f} USD)\n"
+            f"Entry price: {self._format_entry_price(trade.get('entry_price'))}\n"
+            f"ATH: {self._format_money(trade.get('ath_market_cap'))} | Drop: {self._format_percent(trade.get('drop_from_ath'))}\n\n"
+            "Simulation only. Not financial advice."
+        )
+
+    async def _send_paper_reports_if_due(self, app: Application):
+        reports = []
+        for trade in self.paper_journal:
+            if not trade.get('report_enabled'):
+                continue
+            if trade.get('pnl_1h') is not None and not trade.get('pnl_1h_report_sent'):
+                reports.append((trade, '1h'))
+                trade['pnl_1h_report_sent'] = True
+            if trade.get('pnl_6h') is not None and not trade.get('pnl_6h_report_sent'):
+                reports.append((trade, '6h'))
+                trade['pnl_6h_report_sent'] = True
+
+        for trade, horizon in reports[:10]:
+            card_path = self._render_paper_pnl_card(trade, horizon)
+            caption = self._paper_report_caption(trade, horizon)
+            for user_id, settings in self.user_settings.items():
+                if not settings.get('notification_enabled', True):
+                    continue
+                try:
+                    if card_path:
+                        with card_path.open("rb") as handle:
+                            await app.bot.send_photo(chat_id=user_id, photo=handle, caption=caption)
+                    else:
+                        await app.bot.send_message(chat_id=user_id, text=caption)
+                except Exception as exc:
+                    logger.error(f"Paper report failed for user {user_id}: {exc}")
 
     async def _send_paper_page(self, update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 1):
         self._update_paper_journal()
@@ -699,6 +762,7 @@ class RevivalDetectorBot:
             "/set_min_volume 50000 - Update volume filter\n"
             "/set_buy_ratio 1.3 - Update buy/sell filter\n"
             "/set_cooldown 3600 - Update alert cooldown\n"
+            "/set_paper_size 1000 - Update virtual trade size\n"
             "/help - Show help information"
         )
 
@@ -760,6 +824,7 @@ class RevivalDetectorBot:
             "/set_min_volume 50000 - Update volume filter\n"
             "/set_buy_ratio 1.3 - Update buy/sell filter\n"
             "/set_cooldown 3600 - Update alert cooldown\n"
+            "/set_paper_size 1000 - Update virtual trade size\n"
             "/help - Show this help message\n\n"
             "🔹 *Filters applied:*\n"
             "• Only DEX paid tokens (configurable)\n"
@@ -968,6 +1033,7 @@ class RevivalDetectorBot:
             f"Min volume: ${self.api_client.min_volume_24h:,.0f}\n"
             f"Min buy ratio: {self.api_client.min_buy_sell_ratio:.2f}\n"
             f"Cooldown: {self.alert_cooldown_seconds}s\n"
+            f"Paper trade size: {self._format_money(self.paper_trade_size)}\n"
             f"Codex API: {'on' if self.api_client.use_codex_api and self.api_client.codex_api_key else 'off'}"
         )
         await self._send_text(update, context, message)
@@ -1130,6 +1196,18 @@ class RevivalDetectorBot:
             return
         self._update_env_value("ALERT_COOLDOWN", str(self.alert_cooldown_seconds))
         await self._send_text(update, context, f"Alert cooldown set to {self.alert_cooldown_seconds}s")
+
+    async def set_paper_size(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_paper_size 1000")
+            return
+        try:
+            self.paper_trade_size = max(1, float(context.args[0]))
+        except ValueError:
+            await self._send_text(update, context, "Value must be a number.")
+            return
+        self._update_env_value("PAPER_TRADE_SIZE", str(int(self.paper_trade_size) if self.paper_trade_size.is_integer() else self.paper_trade_size))
+        await self._send_text(update, context, f"Paper trade size set to {self._format_money(self.paper_trade_size)}")
 
     async def set_scan_interval(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not context.args:
@@ -1629,6 +1707,7 @@ class RevivalDetectorBot:
                 self.last_scan_found = len(candidates)
                 self.last_scan_ready = sum(1 for token in candidates if token.get('alert_ready'))
                 self._update_paper_journal()
+                await self._send_paper_reports_if_due(app)
                 await self._send_daily_report_if_due(app)
                 self._save_state()
                 logger.info(f"Monitoring {len(self.monitored_tokens)} tokens. Found {len(candidates)} new candidates.")

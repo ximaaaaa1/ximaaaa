@@ -226,6 +226,64 @@ def render_candlestick_chart(
     return output
 
 
+def render_pnl_card(
+    trade: Dict,
+    paper_size: float,
+    horizon: str,
+    output_path: str,
+    width: int = 1000,
+    height: int = 560,
+) -> Optional[Path]:
+    bg = (8, 13, 23)
+    panel = (12, 19, 32)
+    grid = (35, 48, 69)
+    green = (22, 199, 132)
+    red = (248, 81, 73)
+    text = (226, 232, 240)
+    muted = (148, 163, 184)
+
+    pnl_pct = _num(trade.get(f"pnl_{horizon}") if trade.get(f"pnl_{horizon}") is not None else trade.get("current_pnl"))
+    pnl_usd = paper_size * pnl_pct / 100
+    color = green if pnl_pct >= 0 else red
+    symbol = str(trade.get("symbol") or "TOKEN")[:14]
+    grade = str(trade.get("grade") or "C")
+
+    canvas = Canvas(width, height, bg)
+    canvas.rect(0, 0, width - 1, height - 1, bg)
+    canvas.rect(44, 42, width - 45, height - 43, panel)
+    canvas.rect(44, 42, width - 45, height - 43, grid, fill=False)
+
+    canvas.text(72, 72, "REVIVAL DETECTOR PAPER", muted, scale=2)
+    canvas.text(72, 116, f"{symbol} {grade}", text, scale=4)
+    canvas.text(72, 174, f"{horizon.upper()} RESULT", muted, scale=2)
+    canvas.text(72, 214, f"{pnl_pct:+.1f}%", color, scale=7)
+    canvas.text(72, 304, f"{pnl_usd:+.2f} USD", color, scale=4)
+
+    canvas.text(72, 372, f"SIZE {_money_compact(paper_size)}", text, scale=2)
+    canvas.text(72, 406, f"ENTRY {_price(trade.get('entry_price'))}", muted, scale=2)
+    canvas.text(72, 440, f"ATH {_money_compact(trade.get('ath_market_cap'))}  DROP {_pct(trade.get('drop_from_ath'))}", muted, scale=2)
+    canvas.text(72, 474, f"VOL {_money_compact(trade.get('volume_24h'))}  LIQ {_money_compact(trade.get('liquidity'))}", muted, scale=2)
+
+    bar_left, bar_top, bar_right, bar_bottom = 610, 180, 902, 380
+    canvas.rect(bar_left, bar_top, bar_right, bar_bottom, (7, 11, 18))
+    canvas.rect(bar_left, bar_top, bar_right, bar_bottom, grid, fill=False)
+    mid = (bar_top + bar_bottom) // 2
+    canvas.line(bar_left + 14, mid, bar_right - 14, mid, muted)
+    magnitude = min(abs(pnl_pct) / 100, 1)
+    bar_h = max(8, int((bar_bottom - bar_top - 34) * magnitude))
+    if pnl_pct >= 0:
+        canvas.rect(bar_left + 92, mid - bar_h, bar_right - 92, mid, color)
+    else:
+        canvas.rect(bar_left + 92, mid, bar_right - 92, mid + bar_h, color)
+    canvas.text(650, 404, "SIMULATED", muted, scale=2)
+    canvas.text(628, 438, "NOT FINANCIAL ADVICE", muted, scale=2)
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canvas.write_png(output)
+    return output
+
+
 def _num(value) -> float:
     try:
         return float(value or 0)
@@ -244,6 +302,26 @@ def _money(value) -> str:
     if value >= 1_000:
         return f"${value / 1_000:.0f}K"
     return f"${value:.0f}"
+
+
+def _money_compact(value) -> str:
+    value = _num(value)
+    if value >= 1_000_000:
+        return f"${value / 1_000_000:.2f}M"
+    if value >= 1_000:
+        return f"${value / 1_000:.0f}K"
+    return f"${value:.0f}"
+
+
+def _price(value) -> str:
+    value = _num(value)
+    if value <= 0:
+        return "LIMITED"
+    if value < 0.01:
+        return f"${value:.8f}"
+    if value < 1:
+        return f"${value:.4f}"
+    return f"${value:.2f}"
 
 
 def _pct(value) -> str:
