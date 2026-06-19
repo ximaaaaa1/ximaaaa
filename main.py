@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-paper-journal"
+APP_VERSION = "revival-detector-fix-2026-06-19-why-details"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -366,6 +366,12 @@ class RevivalDetectorBot:
 
     def _not_ready_reasons(self, token: Dict) -> list[str]:
         reasons = []
+        buys = self.api_client._to_float(token.get('buys_24h'), 0)
+        sells = self.api_client._to_float(token.get('sells_24h'), 0)
+        buy_sell_ratio = self.api_client._to_float(token.get('buy_sell_ratio'), 0)
+        if not buy_sell_ratio and sells > 0:
+            buy_sell_ratio = buys / sells
+
         if token.get('ath_available') is not True:
             reasons.append(f"ATH not confirmed: {token.get('ath_error') or 'waiting for Codex data'}")
         elif self.api_client._to_float(token.get('ath_market_cap'), 0) < self.api_client.min_ath_market_cap:
@@ -374,15 +380,46 @@ class RevivalDetectorBot:
             reasons.append(f"Drop below {self.api_client.min_drop_from_ath:.0f}%")
         if self.api_client._to_float(token.get('volume_24h'), 0) < self.api_client.min_volume_24h:
             reasons.append(f"Volume below ${self.api_client.min_volume_24h:,.0f}")
-        if self.api_client._to_float(token.get('buy_sell_ratio'), 0) < self.api_client.min_buy_sell_ratio:
+        if buy_sell_ratio < self.api_client.min_buy_sell_ratio:
             reasons.append(f"Buy/sell ratio below {self.api_client.min_buy_sell_ratio:.2f}")
         if self.api_client._to_float(token.get('liquidity'), 0) < self.api_client.min_liquidity:
             reasons.append(f"Liquidity below ${self.api_client.min_liquidity:,.0f}")
-        if self.api_client._to_float(token.get('buys_24h'), 0) <= self.api_client._to_float(token.get('sells_24h'), 0):
+        if buys <= sells:
             reasons.append("Buys are not stronger than sells")
         if token.get('dex_paid') is not True:
             reasons.append("DEX paid not confirmed")
-        return reasons or ["Ready for alert"]
+        if reasons:
+            return reasons
+
+        signal_reasons = token.get('signal_reasons') or []
+        positive = list(signal_reasons[:5])
+        if self.api_client._to_float(token.get('ath_market_cap'), 0) >= self.api_client.min_ath_market_cap:
+            positive.append(f"ATH confirmed above ${self.api_client.min_ath_market_cap:,.0f}")
+        if self.api_client._to_float(token.get('drop_from_ath'), 0) >= self.api_client.min_drop_from_ath:
+            positive.append(f"Drop confirmed above {self.api_client.min_drop_from_ath:.0f}%")
+        if buys > sells:
+            positive.append("Buyers are stronger than sellers")
+        return positive[:6] or ["All alert filters passed"]
+
+    def _build_why_message(self, address: str, token: Dict) -> str:
+        reasons = "\n".join(f"- {reason}" for reason in self._not_ready_reasons(token))
+        buys = self.api_client._to_float(token.get('buys_24h'), 0)
+        sells = self.api_client._to_float(token.get('sells_24h'), 0)
+        ratio = buys / sells if sells > 0 else (buys if buys > 0 else 0)
+        return (
+            f"🔎 {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n\n"
+            f"Status: {self._token_status(token)}\n"
+            f"Grade: {self._grade_token(token)}\n"
+            f"Score: {self.api_client._to_float(token.get('revival_score'), 0):.0f}/100\n\n"
+            f"ATH MC: {self._format_money(token.get('ath_market_cap'))}\n"
+            f"Drop from ATH: {self._format_percent(token.get('drop_from_ath'))}\n"
+            f"Volume 24h: {self._format_money(token.get('volume_24h'))}\n"
+            f"Liquidity: {self._format_money(token.get('liquidity'))}\n"
+            f"Buys/Sells: {buys:.0f}/{sells:.0f} ({ratio:.2f}x)\n"
+            f"DEX paid: {'yes' if token.get('dex_paid') is True else 'not confirmed'}\n\n"
+            f"Why:\n{reasons}\n\n"
+            f"Address: {address}"
+        )
 
     async def _download_chart_image(self, address: str, url: str):
         if not url:
@@ -803,18 +840,7 @@ class RevivalDetectorBot:
             token.update(await self.api_client.fetch_ath_data(token))
             self._save_state()
 
-        reasons = "\n".join(f"- {reason}" for reason in self._not_ready_reasons(token))
-        message = (
-            f"🔎 {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n\n"
-            f"Status: {self._token_status(token)}\n"
-            f"Grade: {self._grade_token(token)}\n"
-            f"ATH MC: {self._format_money(token.get('ath_market_cap'))}\n"
-            f"Drop from ATH: {self._format_percent(token.get('drop_from_ath'))}\n"
-            f"Liquidity: {self._format_money(token.get('liquidity'))}\n"
-            f"Buys/Sells: {token.get('buys_24h', 0):.0f}/{token.get('sells_24h', 0):.0f}\n\n"
-            f"{reasons}\n\n"
-            f"Address: {address}"
-        )
+        message = self._build_why_message(address, token)
         await self._send_text(update, context, message, disable_web_page_preview=True)
 
     async def errors(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1382,11 +1408,11 @@ class RevivalDetectorBot:
             if not token:
                 await self._send_text(update, context, "Token not found in watchlist.")
                 return
-            reasons = "\n".join(f"- {reason}" for reason in self._not_ready_reasons(token))
             await self._send_text(
                 update,
                 context,
-                f"🔎 {token.get('symbol', '???')} {self._grade_token(token)}\n\n{reasons}"
+                self._build_why_message(address, token),
+                disable_web_page_preview=True
             )
         elif data.startswith("mute_token:"):
             address = data.split(":", 1)[1]
