@@ -74,6 +74,8 @@ class APIClient:
         self.ath_lookup_limit = int(os.getenv('ATH_LOOKUP_LIMIT', '2'))
         self.holder_lookup_limit = int(os.getenv('HOLDER_LOOKUP_LIMIT', '2'))
         self.health = {}
+        self.rate_limited_until = {}
+        self.rate_limit_cooldown_seconds = int(os.getenv('API_429_COOLDOWN', '900'))
 
     def _source_from_url(self, url: str) -> str:
         for source in (
@@ -88,15 +90,27 @@ class APIClient:
         return 'api'
 
     def _mark_health(self, source: str, ok: bool, detail: str = ""):
-        item = self.health.setdefault(source, {"ok": True, "errors": 0, "last_error": "", "last_ok_at": None, "last_error_at": None})
+        item = self.health.setdefault(source, {"ok": True, "errors": 0, "last_error": "", "last_ok_at": None, "last_error_at": None, "paused_until": None})
         if ok:
             item["ok"] = True
             item["last_ok_at"] = datetime.utcnow().isoformat()
+            item["paused_until"] = None
             return
         item["ok"] = False
         item["errors"] = int(item.get("errors") or 0) + 1
         item["last_error"] = detail[:180]
         item["last_error_at"] = datetime.utcnow().isoformat()
+
+    def _set_rate_limit_pause(self, source: str, seconds: Optional[int] = None):
+        pause_seconds = seconds or self.rate_limit_cooldown_seconds
+        until = time.time() + pause_seconds
+        self.rate_limited_until[source] = until
+        item = self.health.setdefault(source, {"ok": False, "errors": 0, "last_error": "", "last_ok_at": None, "last_error_at": None, "paused_until": None})
+        item["ok"] = False
+        item["paused_until"] = datetime.utcfromtimestamp(until).isoformat()
+
+    def _is_rate_limited(self, source: str) -> bool:
+        return time.time() < float(self.rate_limited_until.get(source) or 0)
 
     async def initialize(self):
         """Initialize HTTP session"""
@@ -119,6 +133,8 @@ class APIClient:
 
         params = kwargs.pop('params', None)
         source = self._source_from_url(url)
+        if self._is_rate_limited(source):
+            return {'rate_limited': True, 'paused': True}
         for attempt in range(self.max_retries):
             try:
                 async with self.session.get(
@@ -135,6 +151,7 @@ class APIClient:
                     logger.error(f"GET {url} failed: {response.status}")
                     self._mark_health(source, False, f"GET failed {response.status}")
                     if response.status == 429:
+                        self._set_rate_limit_pause(source)
                         return {'rate_limited': True}
                     if response.status in {429, 500, 502, 503, 504} and attempt < self.max_retries - 1:
                         await asyncio.sleep(2 ** attempt)
@@ -157,6 +174,8 @@ class APIClient:
     async def _post_json(self, url: str, payload: Dict) -> Any:
         await self._ensure_session()
         source = self._source_from_url(url)
+        if self._is_rate_limited(source):
+            return {'rate_limited': True, 'paused': True}
 
         try:
             async with self.session.post(
@@ -171,6 +190,7 @@ class APIClient:
                 logger.error(f"POST {url} failed: {response.status}")
                 self._mark_health(source, False, f"POST failed {response.status}")
                 if response.status == 429:
+                    self._set_rate_limit_pause(source)
                     return {'rate_limited': True}
                 return None
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
@@ -236,6 +256,9 @@ class APIClient:
             ('dexscreener_boosts', 'boost')
         ]:
             data = await self._get_json(self.endpoints[endpoint_name])
+            if isinstance(data, dict) and data.get('rate_limited'):
+                logger.warning("DexScreener seed source is rate limited; pausing seed scan")
+                break
             if not isinstance(data, list):
                 continue
 
@@ -289,6 +312,9 @@ class APIClient:
 
         url = self.endpoints['dexscreener_tokens'].format(chain=chain, addresses=token_address)
         pairs = await self._get_json(url)
+        if isinstance(pairs, dict) and pairs.get('rate_limited'):
+            logger.info("Skipping token details for %s: DexScreener rate limited", token_address)
+            return None
         if isinstance(pairs, list) and pairs:
             best_pair = self._select_best_pair(pairs)
             result = self._normalize_dexscreener_pair(best_pair, token_address)
@@ -802,6 +828,9 @@ class APIClient:
                 addresses=','.join(addresses)
             )
             pairs = await self._get_json(url)
+            if isinstance(pairs, dict) and pairs.get('rate_limited'):
+                logger.warning("DexScreener token hydration rate limited; stopping scan early")
+                break
             if not isinstance(pairs, list):
                 continue
 

@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-telegram-dashboard-brief"
+APP_VERSION = "revival-detector-fix-2026-06-20-api-backoff"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -580,6 +580,7 @@ class RevivalDetectorBot:
                 f"Source: {source}\n"
                 f"Errors: {item.get('errors', 0)}\n"
                 f"Last error: {item.get('last_error') or 'unknown'}\n"
+                f"Paused until: {item.get('paused_until') or 'not paused'}\n"
                 f"Time: {item.get('last_error_at') or 'now'}"
             )
             for user_id, settings in self.user_settings.items():
