@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-17-21"
+APP_VERSION = "revival-detector-fix-2026-06-19-paper-journal"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -80,6 +80,7 @@ class RevivalDetectorBot:
         self.user_settings: Dict[int, Dict] = {}  # user_id: settings
         self.monitored_tokens: Dict[str, Dict] = {}  # token_address: token_data
         self.alerts = []
+        self.paper_journal = []
         self.alert_cooldowns: Dict[str, float] = {}
         self.alert_snapshots: Dict[str, Dict] = {}
         self.alert_cooldown_seconds = int(os.getenv('ALERT_COOLDOWN', '3600'))
@@ -132,6 +133,7 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("export", self.export))
         self.app.add_handler(CommandHandler("clear", self.clear_state))
         self.app.add_handler(CommandHandler("alerts", self.show_alerts))
+        self.app.add_handler(CommandHandler("paper", self.show_paper_journal))
         self.app.add_handler(CommandHandler("cancel", self.cancel))
 
         # Button handlers
@@ -200,6 +202,7 @@ class RevivalDetectorBot:
         }
         self.monitored_tokens = state.get('monitored_tokens') or {}
         self.alerts = state.get('alerts') or []
+        self.paper_journal = state.get('paper_journal') or []
         self.alert_cooldowns = {
             address: float(timestamp)
             for address, timestamp in (state.get('alert_cooldowns') or {}).items()
@@ -220,6 +223,7 @@ class RevivalDetectorBot:
             'user_settings': self.user_settings,
             'monitored_tokens': self.monitored_tokens,
             'alerts': self.alerts[:50],
+            'paper_journal': self.paper_journal[:200],
             'alert_cooldowns': self.alert_cooldowns,
             'alert_snapshots': self.alert_snapshots,
             'last_scan_at': self.last_scan_at,
@@ -228,6 +232,70 @@ class RevivalDetectorBot:
             'last_daily_report_date': self.last_daily_report_date,
             'version': APP_VERSION
         })
+
+    def _parse_time(self, value):
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+
+    def _token_trade_price(self, token: Dict):
+        for key in ('price', 'market_cap'):
+            try:
+                value = float(token.get(key) or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+        return 0
+
+    def _record_paper_trade(self, address: str, token: Dict, alert_time: str):
+        entry = self._token_trade_price(token)
+        if not entry:
+            return
+        trade_id = f"{address}:{alert_time}"
+        if any(trade.get('id') == trade_id for trade in self.paper_journal):
+            return
+        self.paper_journal.insert(0, {
+            'id': trade_id,
+            'address': address,
+            'symbol': token.get('symbol'),
+            'name': token.get('name'),
+            'entry_time': alert_time,
+            'entry_price': entry,
+            'current_price': entry,
+            'current_pnl': 0,
+            'pnl_1h': None,
+            'pnl_6h': None,
+            'status': 'open',
+            'revival_score': token.get('revival_score'),
+            'grade': token.get('signal_grade') or self._grade_token(token),
+            'url': token.get('url') or f"https://dexscreener.com/solana/{address}",
+        })
+        self.paper_journal = self.paper_journal[:200]
+
+    def _update_paper_journal(self):
+        now_ts = time.time()
+        for trade in self.paper_journal:
+            token = self.monitored_tokens.get(trade.get('address')) or {}
+            current = self._token_trade_price(token)
+            entry = float(trade.get('entry_price') or 0)
+            if current and entry:
+                pnl = ((current / entry) - 1) * 100
+                trade['current_price'] = current
+                trade['current_pnl'] = round(pnl, 2)
+
+            entry_ts = self._parse_time(trade.get('entry_time'))
+            if not entry_ts or not entry:
+                continue
+            elapsed = now_ts - entry_ts
+            if elapsed >= 3600 and trade.get('pnl_1h') is None:
+                trade['pnl_1h'] = trade.get('current_pnl')
+            if elapsed >= 6 * 3600 and trade.get('pnl_6h') is None:
+                trade['pnl_6h'] = trade.get('current_pnl')
+                trade['status'] = 'closed_6h'
 
     def _alert_signal_improved(self, address: str, token: Dict) -> bool:
         previous = self.alert_snapshots.get(address) or {}
@@ -429,6 +497,7 @@ class RevivalDetectorBot:
             "/chart <address> - Show chart and buy buttons\n"
             "/monitor - View monitored tokens\n"
             "/alerts - View recent alerts\n"
+            "/paper - Paper trading journal\n"
             "/errors - Recent warnings/errors\n"
             "/test_alert - Send test alert\n"
             "/daily_report - Show daily report now\n"
@@ -451,6 +520,9 @@ class RevivalDetectorBot:
             ],
             [
                 InlineKeyboardButton("🔔 Alerts", callback_data="alerts"),
+                InlineKeyboardButton("📒 Paper", callback_data="paper")
+            ],
+            [
                 InlineKeyboardButton("💡 Help", callback_data="help")
             ]
         ]
@@ -485,6 +557,7 @@ class RevivalDetectorBot:
             "/chart <address> - Show chart and buy buttons\n"
             "/monitor - View currently monitored tokens\n"
             "/alerts - View recent alerts\n"
+            "/paper - Paper trading journal\n"
             "/errors - Show recent warnings/errors\n"
             "/test_alert - Send a test alert with chart\n"
             "/daily_report - Show report now\n"
@@ -946,12 +1019,13 @@ class RevivalDetectorBot:
     async def clear_state(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         self.monitored_tokens = {}
         self.alerts = []
+        self.paper_journal = []
         self.alert_cooldowns = {}
         self.last_scan_at = None
         self.last_scan_found = 0
         self.last_scan_ready = 0
         self._save_state()
-        await self._send_text(update, context, "Cleared watchlist and alerts.")
+        await self._send_text(update, context, "Cleared watchlist, alerts, and paper journal.")
 
     async def _send_token_collection(self, update: Update, context: ContextTypes.DEFAULT_TYPE, tokens, title: str):
         if not tokens:
@@ -1246,6 +1320,47 @@ class RevivalDetectorBot:
             parse_mode="Markdown"
         )
 
+    async def show_paper_journal(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show virtual trades created from alerts."""
+        self._update_paper_journal()
+        if not self.paper_journal:
+            await self._send_text(
+                update,
+                context,
+                "📒 *Paper Journal*\n\n"
+                "Пока нет виртуальных сделок. Они появятся автоматически после новых алертов.",
+                parse_mode="Markdown"
+            )
+            return
+
+        closed_1h = [trade for trade in self.paper_journal if trade.get('pnl_1h') is not None]
+        wins = sum(1 for trade in closed_1h if float(trade.get('pnl_1h') or 0) > 0)
+        avg = sum(float(trade.get('pnl_1h') or 0) for trade in closed_1h) / len(closed_1h) if closed_1h else 0
+        win_rate = wins / len(closed_1h) * 100 if closed_1h else 0
+
+        message_text = (
+            "📒 *Paper Journal*\n\n"
+            f"1h win rate: {win_rate:.1f}% / {len(closed_1h)} trades\n"
+            f"Avg 1h PnL: {avg:+.1f}%\n\n"
+        )
+        for trade in self.paper_journal[:10]:
+            current = float(trade.get('current_pnl') or 0)
+            pnl_1h = trade.get('pnl_1h')
+            pnl_6h = trade.get('pnl_6h')
+            message_text += (
+                f"• {trade.get('symbol', '???')} [{trade.get('grade', 'C')}]\n"
+                f"  Now: {current:+.1f}% | 1h: {pnl_1h if pnl_1h is not None else 'waiting'} | "
+                f"6h: {pnl_6h if pnl_6h is not None else 'waiting'}\n"
+                f"  Entry: {trade.get('entry_time', 'unknown')}\n\n"
+            )
+
+        await self._send_text(
+            update,
+            context,
+            message_text,
+            parse_mode="Markdown"
+        )
+
     async def button_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle button callbacks"""
         query = update.callback_query
@@ -1286,6 +1401,8 @@ class RevivalDetectorBot:
             await self._send_monitor_page(update, context, page)
         elif data == "alerts":
             await self.show_alerts(update, context)
+        elif data == "paper":
+            await self.show_paper_journal(update, context)
         elif data == "help":
             await self.help_command(update, context)
 
@@ -1354,6 +1471,7 @@ class RevivalDetectorBot:
                 self.last_scan_at = datetime.utcnow().isoformat()
                 self.last_scan_found = len(candidates)
                 self.last_scan_ready = sum(1 for token in candidates if token.get('alert_ready'))
+                self._update_paper_journal()
                 await self._send_daily_report_if_due(app)
                 self._save_state()
                 logger.info(f"Monitoring {len(self.monitored_tokens)} tokens. Found {len(candidates)} new candidates.")
@@ -1409,13 +1527,15 @@ class RevivalDetectorBot:
             'buys_24h': token.get('buys_24h'),
             'sells_24h': token.get('sells_24h'),
         }
+        alert_time = datetime.utcnow().isoformat()
         alert = {
             **token,
-            'alert_time': datetime.utcnow().isoformat()
+            'alert_time': alert_time
         }
         self.alerts.insert(0, alert)
         if len(self.alerts) > 50:
             self.alerts = self.alerts[:50]
+        self._record_paper_trade(address, token, alert_time)
         self._save_state()
 
         keyboard = InlineKeyboardMarkup([

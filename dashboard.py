@@ -341,7 +341,48 @@ def build_alert_backtests(tokens, raw_alerts, paper_size=100):
     }
 
 
-def build_paper_summary(tokens, alerts, paper_size):
+def build_paper_summary(tokens, alerts, paper_size, journal=None):
+    if journal:
+        positions = []
+        total_pnl = 0
+        wins = 0
+        closed_1h = []
+        for trade in journal[:100]:
+            pnl_pct = _num(trade.get("current_pnl"))
+            pnl_usd = paper_size * pnl_pct / 100
+            total_pnl += pnl_usd
+            wins += 1 if pnl_pct > 0 else 0
+            if trade.get("pnl_1h") is not None:
+                closed_1h.append(_num(trade.get("pnl_1h")))
+            positions.append({
+                "symbol": trade.get("symbol"),
+                "name": trade.get("name"),
+                "address": trade.get("address"),
+                "entry_time": trade.get("entry_time"),
+                "entry": trade.get("entry_price"),
+                "current": trade.get("current_price"),
+                "pnl_pct": round(pnl_pct, 2),
+                "pnl_usd": round(pnl_usd, 2),
+                "pnl_1h": trade.get("pnl_1h"),
+                "pnl_6h": trade.get("pnl_6h"),
+                "status": trade.get("status"),
+                "grade": trade.get("grade"),
+                "revival_score": trade.get("revival_score"),
+                "url": trade.get("url"),
+            })
+        one_hour_wins = sum(1 for pnl in closed_1h if pnl > 0)
+        return {
+            "paper_size": paper_size,
+            "positions": positions[:40],
+            "count": len(positions),
+            "wins": wins,
+            "win_rate": round((wins / len(positions)) * 100, 1) if positions else 0,
+            "total_pnl": round(total_pnl, 2),
+            "completed_1h": len(closed_1h),
+            "win_rate_1h": round((one_hour_wins / len(closed_1h)) * 100, 1) if closed_1h else 0,
+            "avg_1h": round(sum(closed_1h) / len(closed_1h), 2) if closed_1h else 0,
+        }
+
     token_by_address = {token.get("address"): token for token in tokens}
     positions = []
     total_pnl = 0
@@ -374,6 +415,9 @@ def build_paper_summary(tokens, alerts, paper_size):
         "wins": wins,
         "win_rate": round((wins / len(positions)) * 100, 1) if positions else 0,
         "total_pnl": round(total_pnl, 2),
+        "completed_1h": 0,
+        "win_rate_1h": 0,
+        "avg_1h": 0,
     }
 
 
@@ -465,6 +509,7 @@ def build_state_payload():
     )
 
     raw_alerts = state.get("alerts") or []
+    paper_journal = state.get("paper_journal") or []
     alerts = []
     for alert in raw_alerts[:60]:
         alerts.append({
@@ -477,7 +522,7 @@ def build_state_payload():
             "price": alert.get("price"),
             "market_cap": alert.get("market_cap"),
         })
-    paper = build_paper_summary(tokens, alerts, _num(dashboard_settings.get("paper_size")) or 100)
+    paper = build_paper_summary(tokens, alerts, _num(dashboard_settings.get("paper_size")) or 100, paper_journal)
     alert_backtest = build_alert_backtests(tokens, raw_alerts, _num(dashboard_settings.get("paper_size")) or 100)
     return {
         "version": state.get("version"),
@@ -1539,6 +1584,11 @@ HTML = r"""<!doctype html>
       </section>
 
       <section class="side-section">
+        <h3>Paper Journal</h3>
+        <div id="paperJournal"></div>
+      </section>
+
+      <section class="side-section">
         <h3>Settings</h3>
         <div class="control-grid" id="settingsPanel"></div>
       </section>
@@ -1746,6 +1796,7 @@ HTML = r"""<!doctype html>
       renderAnalytics();
       renderAlertBacktest();
       renderBacktestLab();
+      renderPaperJournal();
       renderSettings();
       renderNote();
       renderFeed();
@@ -1973,6 +2024,33 @@ HTML = r"""<!doctype html>
         </div>
       `).join('') || '<div class="alert-item">No alert backtest data yet</div>';
       $('alertBacktest').innerHTML = head + body;
+    }
+
+    function renderPaperJournal() {
+      const paper = state.paper || {};
+      const positions = paper.positions || [];
+      const head = `
+        <div class="metric-line"><span>Open trades</span><b>${paper.count || 0}</b></div>
+        <div class="metric-line"><span>Live paper PnL</span><b class="${Number(paper.total_pnl || 0) >= 0 ? 'positive' : 'negative'}">${Number(paper.total_pnl || 0) >= 0 ? '+' : ''}$${Number(paper.total_pnl || 0).toFixed(2)}</b></div>
+        <div class="metric-line"><span>1h win rate</span><b>${Number(paper.win_rate_1h || 0).toFixed(1)}% / ${paper.completed_1h || 0}</b></div>
+        <div class="metric-line"><span>Avg 1h</span><b class="${Number(paper.avg_1h || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(paper.avg_1h)}</b></div>
+      `;
+      const body = positions.slice(0, 8).map(trade => `
+        <div class="alert-item" data-paper-address="${esc(trade.address || '')}">
+          <b>${esc(trade.symbol || '???')}</b> · ${esc(trade.grade || 'C')} · score ${Number(trade.revival_score || 0).toFixed(0)}
+          <br>Now <span class="${Number(trade.pnl_pct || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(trade.pnl_pct)}</span>
+          · 1h ${pnlText(trade.pnl_1h)} · 6h ${pnlText(trade.pnl_6h)}
+          <br><span class="muted">${esc(trade.status || 'open')} · ${esc(trade.entry_time || '')}</span>
+        </div>
+      `).join('') || '<div class="alert-item">Paper trades appear after new alerts.</div>';
+      $('paperJournal').innerHTML = head + body;
+      document.querySelectorAll('[data-paper-address]').forEach(row => {
+        row.onclick = () => {
+          selected = row.dataset.paperAddress;
+          renderRows();
+          renderDetail();
+        };
+      });
     }
 
     function filteredBacktests() {
