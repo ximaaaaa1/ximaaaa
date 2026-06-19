@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-paper-pnl-cards"
+APP_VERSION = "revival-detector-fix-2026-06-19-paper-suite"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -86,6 +86,7 @@ class RevivalDetectorBot:
         self.alert_cooldown_seconds = int(os.getenv('ALERT_COOLDOWN', '3600'))
         self.scan_interval_seconds = int(os.getenv('SCAN_INTERVAL', '300'))
         self.paper_trade_size = float(os.getenv('PAPER_TRADE_SIZE', '1000'))
+        self.paper_balance = float(os.getenv('PAPER_BALANCE', '10000'))
         self.max_monitored_tokens = int(os.getenv('MAX_MONITORED_TOKENS', '1000'))
         self.started_at = datetime.utcnow()
         self.last_scan_at = None
@@ -131,11 +132,13 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("set_cooldown", self.set_cooldown))
         self.app.add_handler(CommandHandler("set_scan_interval", self.set_scan_interval))
         self.app.add_handler(CommandHandler("set_paper_size", self.set_paper_size))
+        self.app.add_handler(CommandHandler("set_paper_balance", self.set_paper_balance))
         self.app.add_handler(CommandHandler("daily_report", self.daily_report))
         self.app.add_handler(CommandHandler("export", self.export))
         self.app.add_handler(CommandHandler("clear", self.clear_state))
         self.app.add_handler(CommandHandler("alerts", self.show_alerts))
         self.app.add_handler(CommandHandler("paper", self.show_paper_journal))
+        self.app.add_handler(CommandHandler("top_paper", self.top_paper))
         self.app.add_handler(CommandHandler("cancel", self.cancel))
 
         # Button handlers
@@ -376,6 +379,11 @@ class RevivalDetectorBot:
     def _paper_summary(self) -> Dict:
         positions = self.paper_journal
         live_pnl = sum(float(trade.get('current_pnl') or 0) for trade in positions)
+        live_pnl_usd = sum(
+            self.api_client._to_float(trade.get('paper_size'), self.paper_trade_size)
+            * float(trade.get('current_pnl') or 0) / 100
+            for trade in positions
+        )
         closed_1h = [trade for trade in positions if trade.get('pnl_1h') is not None]
         wins_1h = sum(1 for trade in closed_1h if float(trade.get('pnl_1h') or 0) > 0)
         avg_1h = sum(float(trade.get('pnl_1h') or 0) for trade in closed_1h) / len(closed_1h) if closed_1h else 0
@@ -383,10 +391,59 @@ class RevivalDetectorBot:
             'count': len(positions),
             'open': sum(1 for trade in positions if trade.get('status') != 'closed_6h'),
             'live_pnl': live_pnl,
+            'live_pnl_usd': live_pnl_usd,
+            'balance': self.paper_balance + live_pnl_usd,
             'closed_1h': len(closed_1h),
             'win_rate_1h': wins_1h / len(closed_1h) * 100 if closed_1h else 0,
             'avg_1h': avg_1h,
         }
+
+    def _paper_pnl_usd(self, trade: Dict, key: str = 'current_pnl') -> float:
+        size = self.api_client._to_float(trade.get('paper_size'), self.paper_trade_size)
+        pnl = self.api_client._to_float(trade.get(key), 0)
+        return size * pnl / 100
+
+    def _paper_filter_leaderboard(self) -> list[Dict]:
+        filters = [
+            ("Grade A/A+", lambda t: t.get('grade') in {'A', 'A+'}),
+            ("Liquidity $5K+", lambda t: self.api_client._to_float(t.get('liquidity'), 0) >= 5_000),
+            ("Volume $50K+", lambda t: self.api_client._to_float(t.get('volume_24h'), 0) >= 50_000),
+            ("Buyers dominate", lambda t: self.api_client._to_float(t.get('buys_24h'), 0) >= self.api_client._to_float(t.get('sells_24h'), 0)),
+            ("ATH $100K+ drop 70%+", lambda t: self.api_client._to_float(t.get('ath_market_cap'), 0) >= 100_000 and self.api_client._to_float(t.get('drop_from_ath'), 0) >= 70),
+        ]
+        rows = []
+        for label, fn in filters:
+            trades = [trade for trade in self.paper_journal if trade.get('pnl_1h') is not None and fn(trade)]
+            if not trades:
+                continue
+            avg = sum(self.api_client._to_float(trade.get('pnl_1h'), 0) for trade in trades) / len(trades)
+            wins = sum(1 for trade in trades if self.api_client._to_float(trade.get('pnl_1h'), 0) > 0)
+            usd = sum(self._paper_pnl_usd(trade, 'pnl_1h') for trade in trades)
+            rows.append({
+                'label': label,
+                'count': len(trades),
+                'avg_1h': avg,
+                'win_rate': wins / len(trades) * 100,
+                'pnl_usd': usd,
+            })
+        return sorted(rows, key=lambda row: (row['avg_1h'], row['win_rate'], row['count']), reverse=True)
+
+    def _paper_recommendation(self) -> str:
+        leaderboard = self._paper_filter_leaderboard()
+        if not leaderboard:
+            return "Need more completed 1h paper trades."
+        best = leaderboard[0]
+        label = "Best historical filter" if best['avg_1h'] > 0 else "Least bad historical filter"
+        return (
+            f"{label}: {best['label']} "
+            f"({best['avg_1h']:+.1f}% avg 1h, {best['win_rate']:.0f}% win, {best['count']} trades)."
+        )
+
+    def _paper_top_rows(self, limit: int = 5):
+        completed = [trade for trade in self.paper_journal if trade.get('pnl_1h') is not None]
+        best = sorted(completed, key=lambda trade: self.api_client._to_float(trade.get('pnl_1h'), 0), reverse=True)[:limit]
+        worst = sorted(completed, key=lambda trade: self.api_client._to_float(trade.get('pnl_1h'), 0))[:limit]
+        return best, worst
 
     def _paper_trade_line(self, trade: Dict, index: int) -> str:
         symbol = trade.get('symbol') or '???'
@@ -486,9 +543,11 @@ class RevivalDetectorBot:
         message_text = (
             f"📒 Paper Journal — page {page}/{total_pages}\n\n"
             f"Trades: {summary['count']} total, {summary['open']} open\n"
+            f"Paper equity: {self._format_money(summary['balance'])} ({summary['live_pnl_usd']:+.2f} USD)\n"
             f"Live PnL sum: {self._format_pnl(summary['live_pnl'])}\n"
             f"1h win rate: {summary['win_rate_1h']:.1f}% / {summary['closed_1h']} trades\n"
             f"Avg 1h PnL: {self._format_pnl(summary['avg_1h'])}\n\n"
+            f"Recommendation: {self._paper_recommendation()}\n\n"
             + "\n\n".join(
                 self._paper_trade_line(trade, start + offset + 1)
                 for offset, trade in enumerate(rows)
@@ -505,7 +564,7 @@ class RevivalDetectorBot:
         keyboard_rows.append(nav)
         keyboard_rows.append([
             InlineKeyboardButton("🔔 Alerts", callback_data="alerts"),
-            InlineKeyboardButton("📡 Status", callback_data="status")
+            InlineKeyboardButton("🏆 Top", callback_data="top_paper")
         ])
 
         await self._send_text(
@@ -514,6 +573,62 @@ class RevivalDetectorBot:
             message_text,
             reply_markup=InlineKeyboardMarkup(keyboard_rows),
             disable_web_page_preview=True
+        )
+
+    async def _send_paper_token_detail(self, update: Update, context: ContextTypes.DEFAULT_TYPE, address: str):
+        self._update_paper_journal()
+        matches = [trade for trade in self.paper_journal if trade.get('address') == address]
+        if not matches:
+            await self._send_text(update, context, "Paper trade not found yet. Try /paper.")
+            return
+        trade = matches[0]
+        message_text = "📒 Paper Details\n\n" + self._paper_trade_line(trade, 1)
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("📈 Chart", url=trade.get('url') or f"https://dexscreener.com/solana/{address}"),
+                InlineKeyboardButton("💰 Buy", url=f"https://pump.fun/{address}")
+            ],
+            [
+                InlineKeyboardButton("📒 Journal", callback_data="paper"),
+                InlineKeyboardButton("🏆 Top", callback_data="top_paper")
+            ]
+        ])
+        await self._send_text(update, context, message_text, reply_markup=keyboard, disable_web_page_preview=True)
+
+    async def top_paper(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        self._update_paper_journal()
+        best, worst = self._paper_top_rows()
+        leaderboard = self._paper_filter_leaderboard()[:5]
+        lines = ["🏆 Top Paper\n"]
+        if best:
+            lines.append("Best 1h:")
+            for idx, trade in enumerate(best, 1):
+                lines.append(
+                    f"{idx}. {trade.get('symbol', '???')} {self._format_pnl(trade.get('pnl_1h'))} "
+                    f"({self._paper_pnl_usd(trade, 'pnl_1h'):+.2f} USD)"
+                )
+        if worst:
+            lines.append("\nWorst 1h:")
+            for idx, trade in enumerate(worst, 1):
+                lines.append(
+                    f"{idx}. {trade.get('symbol', '???')} {self._format_pnl(trade.get('pnl_1h'))} "
+                    f"({self._paper_pnl_usd(trade, 'pnl_1h'):+.2f} USD)"
+                )
+        if leaderboard:
+            lines.append("\nFilter leaderboard:")
+            for row in leaderboard:
+                lines.append(
+                    f"• {row['label']}: {row['avg_1h']:+.1f}% avg, "
+                    f"{row['win_rate']:.0f}% win, {row['count']} trades"
+                )
+        else:
+            lines.append("\nNeed more completed 1h paper trades.")
+
+        await self._send_text(
+            update,
+            context,
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("📒 Paper", callback_data="paper")]])
         )
 
     def _alert_signal_improved(self, address: str, token: Dict) -> bool:
@@ -755,6 +870,7 @@ class RevivalDetectorBot:
             "/alerts - View recent alerts\n"
             "/paper - Paper trading journal\n"
             "/paper 2 - Open journal page 2\n"
+            "/top_paper - Best/worst paper trades\n"
             "/errors - Recent warnings/errors\n"
             "/test_alert - Send test alert\n"
             "/daily_report - Show daily report now\n"
@@ -763,6 +879,7 @@ class RevivalDetectorBot:
             "/set_buy_ratio 1.3 - Update buy/sell filter\n"
             "/set_cooldown 3600 - Update alert cooldown\n"
             "/set_paper_size 1000 - Update virtual trade size\n"
+            "/set_paper_balance 10000 - Update virtual deposit\n"
             "/help - Show help information"
         )
 
@@ -817,6 +934,7 @@ class RevivalDetectorBot:
             "/alerts - View recent alerts\n"
             "/paper - Paper trading journal\n"
             "/paper 2 - Open journal page 2\n"
+            "/top_paper - Best/worst paper trades\n"
             "/errors - Show recent warnings/errors\n"
             "/test_alert - Send a test alert with chart\n"
             "/daily_report - Show report now\n"
@@ -825,6 +943,7 @@ class RevivalDetectorBot:
             "/set_buy_ratio 1.3 - Update buy/sell filter\n"
             "/set_cooldown 3600 - Update alert cooldown\n"
             "/set_paper_size 1000 - Update virtual trade size\n"
+            "/set_paper_balance 10000 - Update virtual deposit\n"
             "/help - Show this help message\n\n"
             "🔹 *Filters applied:*\n"
             "• Only DEX paid tokens (configurable)\n"
@@ -1034,6 +1153,7 @@ class RevivalDetectorBot:
             f"Min buy ratio: {self.api_client.min_buy_sell_ratio:.2f}\n"
             f"Cooldown: {self.alert_cooldown_seconds}s\n"
             f"Paper trade size: {self._format_money(self.paper_trade_size)}\n"
+            f"Paper start balance: {self._format_money(self.paper_balance)}\n"
             f"Codex API: {'on' if self.api_client.use_codex_api and self.api_client.codex_api_key else 'off'}"
         )
         await self._send_text(update, context, message)
@@ -1209,6 +1329,18 @@ class RevivalDetectorBot:
         self._update_env_value("PAPER_TRADE_SIZE", str(int(self.paper_trade_size) if self.paper_trade_size.is_integer() else self.paper_trade_size))
         await self._send_text(update, context, f"Paper trade size set to {self._format_money(self.paper_trade_size)}")
 
+    async def set_paper_balance(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not context.args:
+            await self._send_text(update, context, "Use: /set_paper_balance 10000")
+            return
+        try:
+            self.paper_balance = max(1, float(context.args[0]))
+        except ValueError:
+            await self._send_text(update, context, "Value must be a number.")
+            return
+        self._update_env_value("PAPER_BALANCE", str(int(self.paper_balance) if self.paper_balance.is_integer() else self.paper_balance))
+        await self._send_text(update, context, f"Paper start balance set to {self._format_money(self.paper_balance)}")
+
     async def set_scan_interval(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not context.args:
             await self._send_text(update, context, "Use: /set_scan_interval 300")
@@ -1266,6 +1398,18 @@ class RevivalDetectorBot:
         if not top_text:
             top_text = "\nNo alert-ready tokens yet."
 
+        self._update_paper_journal()
+        paper = self._paper_summary()
+        best, worst = self._paper_top_rows(limit=1)
+        best_text = (
+            f"{best[0].get('symbol', '???')} {self._format_pnl(best[0].get('pnl_1h'))}"
+            if best else "limited"
+        )
+        worst_text = (
+            f"{worst[0].get('symbol', '???')} {self._format_pnl(worst[0].get('pnl_1h'))}"
+            if worst else "limited"
+        )
+
         return (
             "📊 Daily Revival Report\n\n"
             f"Monitoring: {len(self.monitored_tokens)}\n"
@@ -1275,6 +1419,10 @@ class RevivalDetectorBot:
             f"Last scan ready: {self.last_scan_ready}\n"
             f"Grades: A+={grade_counts.get('A+', 0)}, A={grade_counts.get('A', 0)}, "
             f"B={grade_counts.get('B', 0)}, C={grade_counts.get('C', 0)}\n"
+            f"\nPaper equity: {self._format_money(paper['balance'])} ({paper['live_pnl_usd']:+.2f} USD)\n"
+            f"Paper 1h win rate: {paper['win_rate_1h']:.1f}% / {paper['closed_1h']} trades\n"
+            f"Best/Worst 1h: {best_text} / {worst_text}\n"
+            f"Paper recommendation: {self._paper_recommendation()}\n"
             f"\nTop ready:{top_text}"
         )
 
@@ -1638,6 +1786,11 @@ class RevivalDetectorBot:
             except (IndexError, ValueError):
                 page = 1
             await self._send_paper_page(update, context, page)
+        elif data.startswith("paper_token:"):
+            address = data.split(":", 1)[1]
+            await self._send_paper_token_detail(update, context, address)
+        elif data == "top_paper":
+            await self.top_paper(update, context)
         elif data == "help":
             await self.help_command(update, context)
 
@@ -1781,6 +1934,9 @@ class RevivalDetectorBot:
             ],
             [
                 InlineKeyboardButton("🔎 Why?", callback_data=f"why_token:{address}"),
+                InlineKeyboardButton("📒 Paper", callback_data=f"paper_token:{address}")
+            ],
+            [
                 InlineKeyboardButton("🔇 Mute", callback_data=f"mute_token:{address}")
             ]
         ])
