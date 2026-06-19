@@ -76,6 +76,7 @@ class APIClient:
         self.health = {}
         self.rate_limited_until = {}
         self.rate_limit_cooldown_seconds = int(os.getenv('API_429_COOLDOWN', '900'))
+        self.monthly_limit_cooldown_seconds = int(os.getenv('API_MONTHLY_LIMIT_COOLDOWN', '86400'))
 
     def _source_from_url(self, url: str) -> str:
         for source in (
@@ -108,6 +109,10 @@ class APIClient:
         item = self.health.setdefault(source, {"ok": False, "errors": 0, "last_error": "", "last_ok_at": None, "last_error_at": None, "paused_until": None})
         item["ok"] = False
         item["paused_until"] = datetime.utcfromtimestamp(until).isoformat()
+
+    def _is_monthly_limit_error(self, detail: Any) -> bool:
+        text = json.dumps(detail, default=str).lower()
+        return "monthly limit" in text or "exceeded" in text or "upgrade your plan" in text
 
     def _is_rate_limited(self, source: str) -> bool:
         return time.time() < float(self.rate_limited_until.get(source) or 0)
@@ -205,6 +210,8 @@ class APIClient:
     async def _post_graphql(self, query: str, variables: Optional[Dict] = None) -> Any:
         if not self.codex_api_key:
             return None
+        if self._is_rate_limited('codex'):
+            return {'rate_limited': True, 'paused': True}
 
         await self._ensure_session()
         payload = {'query': query, 'variables': variables or {}}
@@ -228,7 +235,11 @@ class APIClient:
 
                 logger.error(f"Codex GraphQL failed: {response.status} {data.get('errors')}")
                 self._mark_health('codex', False, f"{response.status} {data.get('errors')}")
+                if response.status == 403 and self._is_monthly_limit_error(data.get('errors')):
+                    self._set_rate_limit_pause('codex', self.monthly_limit_cooldown_seconds)
+                    return {'rate_limited': True, 'monthly_limit': True}
                 if response.status == 429:
+                    self._set_rate_limit_pause('codex')
                     return {'rate_limited': True}
                 return None
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:

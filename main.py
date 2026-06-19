@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-20-api-backoff"
+APP_VERSION = "revival-detector-fix-2026-06-20-api-health-digest"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -569,28 +569,33 @@ class RevivalDetectorBot:
 
     async def _send_api_health_alerts_if_due(self, app: Application):
         now = time.time()
-        for source, item in self.api_client.health.items():
-            if item.get('ok') is not False:
-                continue
-            last_sent = float(self.last_api_health_alert_at.get(source) or 0)
-            if now - last_sent < 3600:
-                continue
-            message = (
-                "⚠️ API degraded\n\n"
-                f"Source: {source}\n"
-                f"Errors: {item.get('errors', 0)}\n"
-                f"Last error: {item.get('last_error') or 'unknown'}\n"
-                f"Paused until: {item.get('paused_until') or 'not paused'}\n"
-                f"Time: {item.get('last_error_at') or 'now'}"
+        degraded = [
+            (source, item)
+            for source, item in self.api_client.health.items()
+            if item.get('ok') is False
+        ]
+        if not degraded:
+            return
+        last_sent = float(self.last_api_health_alert_at.get('__digest__') or 0)
+        if now - last_sent < int(os.getenv('API_HEALTH_DIGEST_COOLDOWN', '21600')):
+            return
+        lines = ["⚠️ API health summary\n"]
+        for source, item in degraded[:8]:
+            paused = item.get('paused_until') or 'not paused'
+            error = item.get('last_error') or 'unknown'
+            lines.append(
+                f"• {source}: {item.get('errors', 0)} errors; {error}; paused until {paused}"
             )
-            for user_id, settings in self.user_settings.items():
-                if not settings.get('notification_enabled', True):
-                    continue
-                try:
-                    await app.bot.send_message(chat_id=user_id, text=message)
-                except Exception as exc:
-                    logger.error(f"API health alert failed for user {user_id}: {exc}")
-            self.last_api_health_alert_at[source] = now
+        lines.append("\nBot will keep using cached/free fallback data where possible.")
+        message = "\n".join(lines)
+        for user_id, settings in self.user_settings.items():
+            if not settings.get('notification_enabled', True):
+                continue
+            try:
+                await app.bot.send_message(chat_id=user_id, text=message)
+            except Exception as exc:
+                logger.error(f"API health alert failed for user {user_id}: {exc}")
+        self.last_api_health_alert_at['__digest__'] = now
 
     async def _process_dashboard_actions(self, app: Application):
         state = self.storage.load()
