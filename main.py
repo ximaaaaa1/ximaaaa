@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-why-details"
+APP_VERSION = "revival-detector-fix-2026-06-19-paper-telegram"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -203,6 +203,8 @@ class RevivalDetectorBot:
         self.monitored_tokens = state.get('monitored_tokens') or {}
         self.alerts = state.get('alerts') or []
         self.paper_journal = state.get('paper_journal') or []
+        if not self.paper_journal and self.alerts:
+            self._seed_paper_journal_from_alerts()
         self.alert_cooldowns = {
             address: float(timestamp)
             for address, timestamp in (state.get('alert_cooldowns') or {}).items()
@@ -276,6 +278,13 @@ class RevivalDetectorBot:
         })
         self.paper_journal = self.paper_journal[:200]
 
+    def _seed_paper_journal_from_alerts(self):
+        for alert in reversed(self.alerts):
+            address = alert.get('address')
+            alert_time = alert.get('alert_time')
+            if address and alert_time:
+                self._record_paper_trade(address, alert, alert_time)
+
     def _update_paper_journal(self):
         now_ts = time.time()
         for trade in self.paper_journal:
@@ -296,6 +305,98 @@ class RevivalDetectorBot:
             if elapsed >= 6 * 3600 and trade.get('pnl_6h') is None:
                 trade['pnl_6h'] = trade.get('current_pnl')
                 trade['status'] = 'closed_6h'
+
+    def _format_pnl(self, value) -> str:
+        if value is None:
+            return "waiting"
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "waiting"
+        return f"{value:+.1f}%"
+
+    def _paper_summary(self) -> Dict:
+        positions = self.paper_journal
+        live_pnl = sum(float(trade.get('current_pnl') or 0) for trade in positions)
+        closed_1h = [trade for trade in positions if trade.get('pnl_1h') is not None]
+        wins_1h = sum(1 for trade in closed_1h if float(trade.get('pnl_1h') or 0) > 0)
+        avg_1h = sum(float(trade.get('pnl_1h') or 0) for trade in closed_1h) / len(closed_1h) if closed_1h else 0
+        return {
+            'count': len(positions),
+            'open': sum(1 for trade in positions if trade.get('status') != 'closed_6h'),
+            'live_pnl': live_pnl,
+            'closed_1h': len(closed_1h),
+            'win_rate_1h': wins_1h / len(closed_1h) * 100 if closed_1h else 0,
+            'avg_1h': avg_1h,
+        }
+
+    def _paper_trade_line(self, trade: Dict, index: int) -> str:
+        symbol = trade.get('symbol') or '???'
+        grade = trade.get('grade') or 'C'
+        score = self.api_client._to_float(trade.get('revival_score'), 0)
+        current = self._format_pnl(trade.get('current_pnl'))
+        pnl_1h = self._format_pnl(trade.get('pnl_1h'))
+        pnl_6h = self._format_pnl(trade.get('pnl_6h'))
+        status = trade.get('status') or 'open'
+        entry_time = trade.get('entry_time') or 'unknown'
+        return (
+            f"{index}. {symbol} [{grade}] score {score:.0f}\n"
+            f"   Now: {current} | 1h: {pnl_1h} | 6h: {pnl_6h}\n"
+            f"   Status: {status} | Entry: {entry_time}"
+        )
+
+    async def _send_paper_page(self, update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 1):
+        self._update_paper_journal()
+        self._save_state()
+
+        if not self.paper_journal:
+            await self._send_text(
+                update,
+                context,
+                "📒 Paper Journal\n\n"
+                "Пока нет виртуальных сделок. Они появятся автоматически после новых алертов."
+            )
+            return
+
+        per_page = 5
+        total_pages = max(1, (len(self.paper_journal) + per_page - 1) // per_page)
+        page = min(max(page, 1), total_pages)
+        start = (page - 1) * per_page
+        rows = self.paper_journal[start:start + per_page]
+        summary = self._paper_summary()
+
+        message_text = (
+            f"📒 Paper Journal — page {page}/{total_pages}\n\n"
+            f"Trades: {summary['count']} total, {summary['open']} open\n"
+            f"Live PnL sum: {self._format_pnl(summary['live_pnl'])}\n"
+            f"1h win rate: {summary['win_rate_1h']:.1f}% / {summary['closed_1h']} trades\n"
+            f"Avg 1h PnL: {self._format_pnl(summary['avg_1h'])}\n\n"
+            + "\n\n".join(
+                self._paper_trade_line(trade, start + offset + 1)
+                for offset, trade in enumerate(rows)
+            )
+        )
+
+        keyboard_rows = []
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"paper_page:{page - 1}"))
+        nav.append(InlineKeyboardButton("🔄 Refresh", callback_data=f"paper_page:{page}"))
+        if page < total_pages:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"paper_page:{page + 1}"))
+        keyboard_rows.append(nav)
+        keyboard_rows.append([
+            InlineKeyboardButton("🔔 Alerts", callback_data="alerts"),
+            InlineKeyboardButton("📡 Status", callback_data="status")
+        ])
+
+        await self._send_text(
+            update,
+            context,
+            message_text,
+            reply_markup=InlineKeyboardMarkup(keyboard_rows),
+            disable_web_page_preview=True
+        )
 
     def _alert_signal_improved(self, address: str, token: Dict) -> bool:
         previous = self.alert_snapshots.get(address) or {}
@@ -535,6 +636,7 @@ class RevivalDetectorBot:
             "/monitor - View monitored tokens\n"
             "/alerts - View recent alerts\n"
             "/paper - Paper trading journal\n"
+            "/paper 2 - Open journal page 2\n"
             "/errors - Recent warnings/errors\n"
             "/test_alert - Send test alert\n"
             "/daily_report - Show daily report now\n"
@@ -595,6 +697,7 @@ class RevivalDetectorBot:
             "/monitor - View currently monitored tokens\n"
             "/alerts - View recent alerts\n"
             "/paper - Paper trading journal\n"
+            "/paper 2 - Open journal page 2\n"
             "/errors - Show recent warnings/errors\n"
             "/test_alert - Send a test alert with chart\n"
             "/daily_report - Show report now\n"
@@ -1348,44 +1451,11 @@ class RevivalDetectorBot:
 
     async def show_paper_journal(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show virtual trades created from alerts."""
-        self._update_paper_journal()
-        if not self.paper_journal:
-            await self._send_text(
-                update,
-                context,
-                "📒 *Paper Journal*\n\n"
-                "Пока нет виртуальных сделок. Они появятся автоматически после новых алертов.",
-                parse_mode="Markdown"
-            )
-            return
-
-        closed_1h = [trade for trade in self.paper_journal if trade.get('pnl_1h') is not None]
-        wins = sum(1 for trade in closed_1h if float(trade.get('pnl_1h') or 0) > 0)
-        avg = sum(float(trade.get('pnl_1h') or 0) for trade in closed_1h) / len(closed_1h) if closed_1h else 0
-        win_rate = wins / len(closed_1h) * 100 if closed_1h else 0
-
-        message_text = (
-            "📒 *Paper Journal*\n\n"
-            f"1h win rate: {win_rate:.1f}% / {len(closed_1h)} trades\n"
-            f"Avg 1h PnL: {avg:+.1f}%\n\n"
-        )
-        for trade in self.paper_journal[:10]:
-            current = float(trade.get('current_pnl') or 0)
-            pnl_1h = trade.get('pnl_1h')
-            pnl_6h = trade.get('pnl_6h')
-            message_text += (
-                f"• {trade.get('symbol', '???')} [{trade.get('grade', 'C')}]\n"
-                f"  Now: {current:+.1f}% | 1h: {pnl_1h if pnl_1h is not None else 'waiting'} | "
-                f"6h: {pnl_6h if pnl_6h is not None else 'waiting'}\n"
-                f"  Entry: {trade.get('entry_time', 'unknown')}\n\n"
-            )
-
-        await self._send_text(
-            update,
-            context,
-            message_text,
-            parse_mode="Markdown"
-        )
+        try:
+            page = int(context.args[0]) if context.args else 1
+        except (ValueError, IndexError):
+            page = 1
+        await self._send_paper_page(update, context, page)
 
     async def button_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle button callbacks"""
@@ -1429,6 +1499,12 @@ class RevivalDetectorBot:
             await self.show_alerts(update, context)
         elif data == "paper":
             await self.show_paper_journal(update, context)
+        elif data.startswith("paper_page:"):
+            try:
+                page = int(data.split(":", 1)[1])
+            except (IndexError, ValueError):
+                page = 1
+            await self._send_paper_page(update, context, page)
         elif data == "help":
             await self.help_command(update, context)
 
