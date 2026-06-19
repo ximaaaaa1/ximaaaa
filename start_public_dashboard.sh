@@ -28,6 +28,9 @@ if ! command -v npm >/dev/null 2>&1; then
   exit 1
 fi
 
+export npm_config_cache="${PROJECT_NPM_CACHE:-$PWD/.npm-cache}"
+mkdir -p "$npm_config_cache"
+
 source venv/bin/activate
 
 python dashboard.py --host "$HOST" --port "$PORT" &
@@ -41,7 +44,7 @@ trap cleanup EXIT
 echo "Dashboard local: http://$HOST:$PORT/?token=$DASHBOARD_TOKEN"
 echo "Starting public HTTPS tunnel..."
 
-npx --yes localtunnel --port "$PORT" --local-host "$HOST" 2>&1 | while IFS= read -r line; do
+npx --yes --cache "$npm_config_cache" localtunnel --port "$PORT" --local-host "$HOST" 2>&1 | while IFS= read -r line; do
   echo "$line"
   if [[ "$line" == *"your url is:"* ]]; then
     PUBLIC_URL="${line##*your url is: }"
