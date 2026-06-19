@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import mimetypes
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +27,8 @@ DEFAULT_DASHBOARD_SETTINGS = {
     "min_buy_ratio": 1.0,
     "paper_size": 100,
 }
+
+DASHBOARD_TOKEN = os.getenv("DASHBOARD_TOKEN", "")
 
 
 def load_state():
@@ -49,6 +52,14 @@ def _num(value):
         return float(value or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def _check_dashboard_token(request):
+    if not DASHBOARD_TOKEN:
+        return
+    supplied = request.headers.get("X-Dashboard-Token") or request.query.get("token")
+    if supplied != DASHBOARD_TOKEN:
+        raise web.HTTPUnauthorized(text="Dashboard token required")
 
 
 def token_ready(token):
@@ -558,6 +569,8 @@ async def api_state(_request):
 
 
 async def api_settings(request):
+    if request.method != "GET":
+        _check_dashboard_token(request)
     state = load_state()
     if request.method == "GET":
         return web.json_response({
@@ -579,6 +592,7 @@ async def api_settings(request):
 
 
 async def api_note(request):
+    _check_dashboard_token(request)
     data = await request.json()
     address = "".join(ch for ch in str(data.get("address") or "") if ch.isalnum())
     if not address:
@@ -595,6 +609,7 @@ async def api_note(request):
 
 
 async def api_action(request):
+    _check_dashboard_token(request)
     data = await request.json()
     action_type = str(data.get("type") or "")
     allowed = {"force_scan", "test_alert", "set_paper_size", "mute_token"}
@@ -1677,6 +1692,9 @@ HTML = r"""<!doctype html>
     let chartAnimationId = null;
     let btHorizon = '1h';
     let btFilter = '';
+    const urlToken = new URLSearchParams(window.location.search).get('token');
+    if (urlToken) localStorage.setItem('revival.dashboardToken', urlToken);
+    const dashboardToken = localStorage.getItem('revival.dashboardToken') || '';
 
     const $ = id => document.getElementById(id);
     const gradeClass = grade => String(grade || 'C').toLowerCase().replace('+', 'p');
@@ -2256,7 +2274,7 @@ HTML = r"""<!doctype html>
           });
           const res = await fetch('/api/settings', {
             method: 'POST',
-            headers: {'Content-Type': 'application/json'},
+            headers: {'Content-Type': 'application/json', 'X-Dashboard-Token': dashboardToken},
             body: JSON.stringify(data)
           });
           state.settings = await res.json();
@@ -2268,7 +2286,7 @@ HTML = r"""<!doctype html>
     async function queueAction(type, extra = {}) {
       const res = await fetch('/api/action', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', 'X-Dashboard-Token': dashboardToken},
         body: JSON.stringify({type, ...extra})
       });
       if (!res.ok) {
@@ -2567,7 +2585,7 @@ HTML = r"""<!doctype html>
       const note = $('tokenNote').value;
       const res = await fetch('/api/note', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', 'X-Dashboard-Token': dashboardToken},
         body: JSON.stringify({address: t.address, note})
       });
       const saved = await res.json();
