@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.error import Conflict, TelegramError
 from telegram.ext import (
     Application,
@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-dashboard-risk-health"
+APP_VERSION = "revival-detector-fix-2026-06-19-telegram-dashboard-brief"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -87,6 +87,7 @@ class RevivalDetectorBot:
         self.scan_interval_seconds = int(os.getenv('SCAN_INTERVAL', '300'))
         self.paper_trade_size = float(os.getenv('PAPER_TRADE_SIZE', '1000'))
         self.paper_balance = float(os.getenv('PAPER_BALANCE', '10000'))
+        self.dashboard_url = os.getenv('DASHBOARD_URL', 'http://127.0.0.1:8086/')
         self.max_monitored_tokens = int(os.getenv('MAX_MONITORED_TOKENS', '1000'))
         self.started_at = datetime.utcnow()
         self.last_scan_at = None
@@ -123,6 +124,8 @@ class RevivalDetectorBot:
         self.app.add_handler(CommandHandler("ready", self.ready))
         self.app.add_handler(CommandHandler("why", self.why))
         self.app.add_handler(CommandHandler("status", self.status))
+        self.app.add_handler(CommandHandler("dashboard", self.dashboard))
+        self.app.add_handler(CommandHandler("brief", self.brief))
         self.app.add_handler(CommandHandler("errors", self.errors))
         self.app.add_handler(CommandHandler("test_alert", self.test_alert))
         self.app.add_handler(CommandHandler("set_min_ath", self.set_min_ath))
@@ -936,6 +939,14 @@ class RevivalDetectorBot:
         output_path = CHART_DIR / f"{safe_address}_candles.png"
         return render_candlestick_chart(token, ohlcv, str(output_path))
 
+    def _dashboard_button(self):
+        url = (self.dashboard_url or "").strip()
+        if not url:
+            return InlineKeyboardButton("📊 Dashboard", callback_data="status")
+        if url.startswith("https://"):
+            return InlineKeyboardButton("📊 Dashboard", web_app=WebAppInfo(url=url))
+        return InlineKeyboardButton("📊 Dashboard", url=url)
+
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Send welcome message with main menu"""
         user = self._get_user(update)
@@ -961,6 +972,8 @@ class RevivalDetectorBot:
             "/settings - Adjust detection parameters\n"
             "/scan - Scan for revival candidates now\n"
             "/token <address> - Full token card\n"
+            "/dashboard - Open live dashboard\n"
+            "/brief - Voice-style daily brief\n"
             "/status - Bot health and counters\n"
             "/ready - Alert-ready tokens only\n"
             "/watchlist - All monitored tokens\n"
@@ -988,7 +1001,11 @@ class RevivalDetectorBot:
         keyboard = [
             [
                 InlineKeyboardButton("🔧 Settings", callback_data="settings"),
-                InlineKeyboardButton("📊 Monitored", callback_data="monitored")
+                self._dashboard_button()
+            ],
+            [
+                InlineKeyboardButton("📊 Monitored", callback_data="monitored"),
+                InlineKeyboardButton("🎙 Brief", callback_data="brief")
             ],
             [
                 InlineKeyboardButton("✅ Ready", callback_data="ready"),
@@ -1025,6 +1042,8 @@ class RevivalDetectorBot:
             "/settings - Configure detection parameters\n"
             "/scan - Scan for revival candidates now\n"
             "/token <address> - Full token card\n"
+            "/dashboard - Open live dashboard\n"
+            "/brief - Voice-style daily brief\n"
             "/status - Bot health and counters\n"
             "/ready - Show only alert-ready tokens\n"
             "/watchlist - Show all monitored tokens\n"
@@ -1255,6 +1274,7 @@ class RevivalDetectorBot:
             f"Cooldown: {self.alert_cooldown_seconds}s\n"
             f"Paper trade size: {self._format_money(self.paper_trade_size)}\n"
             f"Paper start balance: {self._format_money(self.paper_balance)}\n"
+            f"Dashboard URL: {self.dashboard_url or 'not set'}\n"
             f"Codex API: {'on' if self.api_client.use_codex_api and self.api_client.codex_api_key else 'off'}"
         )
         await self._send_text(update, context, message)
@@ -1287,6 +1307,55 @@ class RevivalDetectorBot:
 
         message = self._build_why_message(address, token)
         await self._send_text(update, context, message, disable_web_page_preview=True)
+
+    def _build_brief_report(self) -> str:
+        self._update_paper_journal()
+        ready_tokens = [
+            token for token in self.monitored_tokens.values()
+            if self.api_client.has_confirmed_ath_revival(token)
+        ]
+        strong = [token for token in self.monitored_tokens.values() if self._grade_token(token) in {'A+', 'A'}]
+        paper = self._paper_summary()
+        best, worst = self._paper_top_rows(limit=1)
+        api_bad = [source for source, item in self.api_client.health.items() if item.get('ok') is False]
+        mood = "quiet"
+        if len(ready_tokens) >= 10 or self.last_scan_ready >= 5:
+            mood = "hot"
+        elif len(ready_tokens) >= 3 or strong:
+            mood = "warming up"
+
+        best_text = f"{best[0].get('symbol', '???')} {self._format_pnl(best[0].get('pnl_1h'))}" if best else "no completed winner yet"
+        worst_text = f"{worst[0].get('symbol', '???')} {self._format_pnl(worst[0].get('pnl_1h'))}" if worst else "no completed loser yet"
+        api_text = ", ".join(api_bad) if api_bad else "all tracked APIs look ok"
+
+        return (
+            "🎙 Revival Brief\n\n"
+            f"Market mood: {mood}.\n"
+            f"Watchlist has {len(self.monitored_tokens)} tokens, {len(ready_tokens)} are alert-ready, "
+            f"and {len(strong)} are A/A+ grade.\n\n"
+            f"Paper equity is {self._format_money(paper['balance'])} "
+            f"({paper['live_pnl_usd']:+.2f} USD). "
+            f"1h win rate is {paper['win_rate_1h']:.1f}% over {paper['closed_1h']} trades.\n"
+            f"Best 1h: {best_text}. Worst 1h: {worst_text}.\n\n"
+            f"Strategy note: {self._paper_recommendation()}\n"
+            f"API health: {api_text}.\n\n"
+            "Plan: focus on Ready or A/A+ tokens with confirmed ATH, strong liquidity, and buyers stronger than sellers."
+        )
+
+    async def brief(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self._send_text(update, context, self._build_brief_report(), disable_web_page_preview=True)
+
+    async def dashboard(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        text = (
+            "📊 Revival Dashboard\n\n"
+            "Open the live monitor from Telegram. For true Telegram Mini App mode, set DASHBOARD_URL to a public HTTPS URL."
+        )
+        await self._send_text(
+            update,
+            context,
+            text,
+            reply_markup=InlineKeyboardMarkup([[self._dashboard_button()]])
+        )
 
     async def errors(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         log_path = LOG_DIR / "revival_detector.log"
@@ -1530,7 +1599,8 @@ class RevivalDetectorBot:
             f"Paper 1h win rate: {paper['win_rate_1h']:.1f}% / {paper['closed_1h']} trades\n"
             f"Best/Worst 1h: {best_text} / {worst_text}\n"
             f"Paper recommendation: {self._paper_recommendation()}\n"
-            f"\nTop ready:{top_text}"
+            f"\nTop ready:{top_text}\n\n"
+            f"{self._build_brief_report()}"
         )
 
     async def clear_state(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1898,6 +1968,8 @@ class RevivalDetectorBot:
             await self._send_paper_token_detail(update, context, address)
         elif data == "top_paper":
             await self.top_paper(update, context)
+        elif data == "brief":
+            await self.brief(update, context)
         elif data == "help":
             await self.help_command(update, context)
 
