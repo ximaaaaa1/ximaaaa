@@ -73,6 +73,30 @@ class APIClient:
         self.min_buy_sell_ratio = float(os.getenv('MIN_BUY_SELL_RATIO', '1.0'))
         self.ath_lookup_limit = int(os.getenv('ATH_LOOKUP_LIMIT', '2'))
         self.holder_lookup_limit = int(os.getenv('HOLDER_LOOKUP_LIMIT', '2'))
+        self.health = {}
+
+    def _source_from_url(self, url: str) -> str:
+        for source in (
+            'dexscreener',
+            'codex',
+            'geckoterminal',
+            'solana',
+            'coingecko',
+        ):
+            if source in url.lower():
+                return source
+        return 'api'
+
+    def _mark_health(self, source: str, ok: bool, detail: str = ""):
+        item = self.health.setdefault(source, {"ok": True, "errors": 0, "last_error": "", "last_ok_at": None, "last_error_at": None})
+        if ok:
+            item["ok"] = True
+            item["last_ok_at"] = datetime.utcnow().isoformat()
+            return
+        item["ok"] = False
+        item["errors"] = int(item.get("errors") or 0) + 1
+        item["last_error"] = detail[:180]
+        item["last_error_at"] = datetime.utcnow().isoformat()
 
     async def initialize(self):
         """Initialize HTTP session"""
@@ -94,6 +118,7 @@ class APIClient:
         await self._ensure_session()
 
         params = kwargs.pop('params', None)
+        source = self._source_from_url(url)
         for attempt in range(self.max_retries):
             try:
                 async with self.session.get(
@@ -104,9 +129,11 @@ class APIClient:
                     **kwargs
                 ) as response:
                     if response.status == 200:
+                        self._mark_health(source, True)
                         return await response.json()
 
                     logger.error(f"GET {url} failed: {response.status}")
+                    self._mark_health(source, False, f"GET failed {response.status}")
                     if response.status == 429:
                         return {'rate_limited': True}
                     if response.status in {429, 500, 502, 503, 504} and attempt < self.max_retries - 1:
@@ -115,18 +142,21 @@ class APIClient:
                     return None
             except (aiohttp.ClientError, asyncio.TimeoutError) as e:
                 logger.error(f"GET {url} error (attempt {attempt + 1}): {str(e)}")
+                self._mark_health(source, False, str(e))
                 if attempt < self.max_retries - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
                 return None
             except Exception as e:
                 logger.error(f"Unexpected GET {url} error: {str(e)}")
+                self._mark_health(source, False, str(e))
                 return None
 
         return None
 
     async def _post_json(self, url: str, payload: Dict) -> Any:
         await self._ensure_session()
+        source = self._source_from_url(url)
 
         try:
             async with self.session.post(
@@ -136,16 +166,20 @@ class APIClient:
                 timeout=self.session_timeout
             ) as response:
                 if response.status == 200:
+                    self._mark_health(source, True)
                     return await response.json()
                 logger.error(f"POST {url} failed: {response.status}")
+                self._mark_health(source, False, f"POST failed {response.status}")
                 if response.status == 429:
                     return {'rate_limited': True}
                 return None
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.error(f"POST {url} error: {str(e)}")
+            self._mark_health(source, False, str(e))
             return None
         except Exception as e:
             logger.error(f"Unexpected POST {url} error: {str(e)}")
+            self._mark_health(source, False, str(e))
             return None
 
     async def _post_graphql(self, query: str, variables: Optional[Dict] = None) -> Any:
@@ -169,17 +203,21 @@ class APIClient:
             ) as response:
                 data = await response.json(content_type=None)
                 if response.status == 200 and not data.get('errors'):
+                    self._mark_health('codex', True)
                     return data.get('data')
 
                 logger.error(f"Codex GraphQL failed: {response.status} {data.get('errors')}")
+                self._mark_health('codex', False, f"{response.status} {data.get('errors')}")
                 if response.status == 429:
                     return {'rate_limited': True}
                 return None
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.error(f"Codex GraphQL error: {str(e)}")
+            self._mark_health('codex', False, str(e))
             return None
         except Exception as e:
             logger.error(f"Unexpected Codex GraphQL error: {str(e)}")
+            self._mark_health('codex', False, str(e))
             return None
 
     async def fetch_pump_fun_tokens(self, chain: str = 'solana', limit: int = 100) -> List[Dict]:

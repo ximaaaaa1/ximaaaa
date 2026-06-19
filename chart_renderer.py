@@ -284,6 +284,63 @@ def render_pnl_card(
     return output
 
 
+def render_daily_paper_card(
+    summary: Dict,
+    best: List[Dict],
+    worst: List[Dict],
+    recommendation: str,
+    output_path: str,
+    width: int = 1100,
+    height: int = 680,
+) -> Optional[Path]:
+    bg = (8, 13, 23)
+    panel = (12, 19, 32)
+    grid = (35, 48, 69)
+    green = (22, 199, 132)
+    red = (248, 81, 73)
+    text = (226, 232, 240)
+    muted = (148, 163, 184)
+
+    pnl_usd = _num(summary.get("live_pnl_usd"))
+    balance = _num(summary.get("balance"))
+    win_rate = _num(summary.get("win_rate_1h"))
+    avg_1h = _num(summary.get("avg_1h"))
+    pnl_color = green if pnl_usd >= 0 else red
+
+    canvas = Canvas(width, height, bg)
+    canvas.rect(0, 0, width - 1, height - 1, bg)
+    canvas.rect(44, 42, width - 45, height - 43, panel)
+    canvas.rect(44, 42, width - 45, height - 43, grid, fill=False)
+    canvas.text(72, 72, "DAILY PAPER REPORT", muted, scale=2)
+    canvas.text(72, 116, "REVIVAL DETECTOR", text, scale=4)
+
+    canvas.text(72, 190, "EQUITY", muted, scale=2)
+    canvas.text(72, 226, _money_compact(balance), text, scale=5)
+    canvas.text(72, 302, f"{pnl_usd:+.2f} USD", pnl_color, scale=4)
+    canvas.text(72, 362, f"WIN {win_rate:.0f}%  AVG {avg_1h:+.1f}%", text, scale=2)
+
+    x2 = 610
+    canvas.text(x2, 190, "BEST 1H", muted, scale=2)
+    y = 226
+    for trade in best[:3]:
+        canvas.text(x2, y, f"{str(trade.get('symbol') or '???')[:8]} {_pct_signed(trade.get('pnl_1h'))}", green, scale=2)
+        y += 38
+    canvas.text(x2, 372, "WORST 1H", muted, scale=2)
+    y = 408
+    for trade in worst[:3]:
+        canvas.text(x2, y, f"{str(trade.get('symbol') or '???')[:8]} {_pct_signed(trade.get('pnl_1h'))}", red, scale=2)
+        y += 38
+
+    canvas.text(72, 520, "RECOMMENDATION", muted, scale=2)
+    cleaned = "".join(ch if ch.isalnum() or ch in " +-.$%:/()" else " " for ch in recommendation.upper())[:78]
+    canvas.text(72, 556, cleaned, text, scale=2)
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    canvas.write_png(output)
+    return output
+
+
 def _num(value) -> float:
     try:
         return float(value or 0)
@@ -327,6 +384,11 @@ def _price(value) -> str:
 def _pct(value) -> str:
     value = _num(value)
     return f"{value:.0f}%"
+
+
+def _pct_signed(value) -> str:
+    value = _num(value)
+    return f"{value:+.1f}%"
 
 
 FONT = {

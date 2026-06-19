@@ -28,7 +28,7 @@ from telegram.ext import (
 )
 
 from api_client import APIClient
-from chart_renderer import render_candlestick_chart, render_pnl_card
+from chart_renderer import render_candlestick_chart, render_pnl_card, render_daily_paper_card
 from exporter import export_watchlist
 from storage import StateStorage
 
@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-paper-suite"
+APP_VERSION = "revival-detector-fix-2026-06-19-dashboard-risk-health"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -95,6 +95,7 @@ class RevivalDetectorBot:
         self.daily_report_hour = int(os.getenv('DAILY_REPORT_HOUR', '20'))
         self.refresh_existing_limit = int(os.getenv('REFRESH_EXISTING_LIMIT', '20'))
         self.last_daily_report_date = None
+        self.last_api_health_alert_at = {}
         self.storage = StateStorage(os.getenv('STATE_FILE', str(DATA_DIR / "state.json")))
         self.users_configuring_settings = set()
         self.monitoring_task = None
@@ -219,6 +220,7 @@ class RevivalDetectorBot:
         self.last_scan_found = int(state.get('last_scan_found') or 0)
         self.last_scan_ready = int(state.get('last_scan_ready') or 0)
         self.last_daily_report_date = state.get('last_daily_report_date')
+        self.last_api_health_alert_at = state.get('last_api_health_alert_at') or {}
         logger.info(
             "Loaded state: %s monitored tokens, %s alerts",
             len(self.monitored_tokens),
@@ -237,6 +239,8 @@ class RevivalDetectorBot:
             'last_scan_found': self.last_scan_found,
             'last_scan_ready': self.last_scan_ready,
             'last_daily_report_date': self.last_daily_report_date,
+            'last_api_health_alert_at': self.last_api_health_alert_at,
+            'api_health': self.api_client.health,
             'version': APP_VERSION
         })
 
@@ -445,6 +449,39 @@ class RevivalDetectorBot:
         worst = sorted(completed, key=lambda trade: self.api_client._to_float(trade.get('pnl_1h'), 0))[:limit]
         return best, worst
 
+    def _token_risk(self, token: Dict):
+        risk = 0
+        reasons = []
+        liquidity = self.api_client._to_float(token.get('liquidity'), 0)
+        volume_24h = self.api_client._to_float(token.get('volume_24h'), 0)
+        buys = self.api_client._to_float(token.get('buys_24h'), 0)
+        sells = self.api_client._to_float(token.get('sells_24h'), 0)
+        price_h1 = self.api_client._to_float(token.get('price_change_h1'), 0)
+        drop = self.api_client._to_float(token.get('drop_from_ath'), 0)
+        whale = self.api_client._to_float(token.get('largest_whale_percent'), 0)
+        if liquidity < 2_500:
+            risk += 28
+            reasons.append("low liquidity")
+        elif liquidity < 5_000:
+            risk += 16
+            reasons.append("thin liquidity")
+        if volume_24h < 5_000:
+            risk += 22
+            reasons.append("weak volume")
+        if sells > buys * 1.35 and sells > 25:
+            risk += 22
+            reasons.append("sells dominate")
+        if price_h1 < -20:
+            risk += 16
+            reasons.append("1h dump")
+        if drop < 70:
+            risk += 10
+            reasons.append("drop not deep enough")
+        if whale >= 25:
+            risk += 24
+            reasons.append("whale risk")
+        return min(100, round(risk)), reasons[:4]
+
     def _paper_trade_line(self, trade: Dict, index: int) -> str:
         symbol = trade.get('symbol') or '???'
         grade = trade.get('grade') or 'C'
@@ -493,6 +530,13 @@ class RevivalDetectorBot:
             "Simulation only. Not financial advice."
         )
 
+    def _render_daily_paper_card(self):
+        self._update_paper_journal()
+        summary = self._paper_summary()
+        best, worst = self._paper_top_rows(limit=3)
+        output_path = CHART_DIR / "daily_paper_report.png"
+        return render_daily_paper_card(summary, best, worst, self._paper_recommendation(), str(output_path))
+
     async def _send_paper_reports_if_due(self, app: Application):
         reports = []
         for trade in self.paper_journal:
@@ -519,6 +563,63 @@ class RevivalDetectorBot:
                         await app.bot.send_message(chat_id=user_id, text=caption)
                 except Exception as exc:
                     logger.error(f"Paper report failed for user {user_id}: {exc}")
+
+    async def _send_api_health_alerts_if_due(self, app: Application):
+        now = time.time()
+        for source, item in self.api_client.health.items():
+            if item.get('ok') is not False:
+                continue
+            last_sent = float(self.last_api_health_alert_at.get(source) or 0)
+            if now - last_sent < 3600:
+                continue
+            message = (
+                "⚠️ API degraded\n\n"
+                f"Source: {source}\n"
+                f"Errors: {item.get('errors', 0)}\n"
+                f"Last error: {item.get('last_error') or 'unknown'}\n"
+                f"Time: {item.get('last_error_at') or 'now'}"
+            )
+            for user_id, settings in self.user_settings.items():
+                if not settings.get('notification_enabled', True):
+                    continue
+                try:
+                    await app.bot.send_message(chat_id=user_id, text=message)
+                except Exception as exc:
+                    logger.error(f"API health alert failed for user {user_id}: {exc}")
+            self.last_api_health_alert_at[source] = now
+
+    async def _process_dashboard_actions(self, app: Application):
+        state = self.storage.load()
+        actions = state.get('dashboard_actions') or []
+        if not actions:
+            return
+        state['dashboard_actions'] = []
+        self.storage.save(state)
+        for action in actions[:10]:
+            kind = action.get('type')
+            if kind == 'force_scan':
+                candidates = await self.api_client.scan_for_revival_candidates()
+                for token in candidates:
+                    address = token.get('address')
+                    if address and address not in self.monitored_tokens:
+                        self.monitored_tokens[address] = token
+                self.last_scan_at = datetime.utcnow().isoformat()
+                self.last_scan_found = len(candidates)
+                self.last_scan_ready = sum(1 for token in candidates if token.get('alert_ready'))
+            elif kind == 'test_alert':
+                sample = next(iter(self.monitored_tokens.values()), None)
+                if sample:
+                    await self._send_candidate_alert(app, sample.get('address', 'test'), sample, force=True)
+            elif kind == 'set_paper_size':
+                size = self.api_client._to_float(action.get('value'), 0)
+                if size > 0:
+                    self.paper_trade_size = size
+                    self._update_env_value("PAPER_TRADE_SIZE", str(int(size) if size.is_integer() else size))
+            elif kind == 'mute_token':
+                address = action.get('address')
+                if address:
+                    self.monitored_tokens.pop(address, None)
+        self._save_state()
 
     async def _send_paper_page(self, update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 1):
         self._update_paper_journal()
@@ -1354,6 +1455,12 @@ class RevivalDetectorBot:
         await self._send_text(update, context, f"Scan interval set to {self.scan_interval_seconds}s")
 
     async def daily_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        card_path = self._render_daily_paper_card()
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if chat_id and card_path:
+            with card_path.open("rb") as handle:
+                await context.bot.send_photo(chat_id=chat_id, photo=handle, caption=self._build_daily_report())
+            return
         await self._send_text(update, context, self._build_daily_report())
 
     async def export(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1806,6 +1913,7 @@ class RevivalDetectorBot:
         """Background task to monitor tokens for revival patterns"""
         while True:
             try:
+                await self._process_dashboard_actions(app)
                 logger.info("Starting token scan for revival candidates...")
                 candidates = await self.api_client.scan_for_revival_candidates()
 
@@ -1861,6 +1969,7 @@ class RevivalDetectorBot:
                 self.last_scan_ready = sum(1 for token in candidates if token.get('alert_ready'))
                 self._update_paper_journal()
                 await self._send_paper_reports_if_due(app)
+                await self._send_api_health_alerts_if_due(app)
                 await self._send_daily_report_if_due(app)
                 self._save_state()
                 logger.info(f"Monitoring {len(self.monitored_tokens)} tokens. Found {len(candidates)} new candidates.")
@@ -1876,11 +1985,16 @@ class RevivalDetectorBot:
         if now.hour != self.daily_report_hour or self.last_daily_report_date == today:
             return
         report = self._build_daily_report()
+        card_path = self._render_daily_paper_card()
         for user_id, settings in self.user_settings.items():
             if not settings.get('notification_enabled', True):
                 continue
             try:
-                await app.bot.send_message(chat_id=user_id, text=report)
+                if card_path:
+                    with card_path.open("rb") as handle:
+                        await app.bot.send_photo(chat_id=user_id, photo=handle, caption=report)
+                else:
+                    await app.bot.send_message(chat_id=user_id, text=report)
             except Exception as exc:
                 logger.error(f"Daily report failed for user {user_id}: {exc}")
         self.last_daily_report_date = today
@@ -1942,11 +2056,15 @@ class RevivalDetectorBot:
         ])
         reasons = ', '.join(token.get('signal_reasons', [])[:4]) or 'revival signal'
         grade = self._grade_token(token)
+        risk_score, risk_reasons = self._token_risk(token)
+        risk_label = "high" if risk_score >= 60 else "medium" if risk_score >= 30 else "low"
+        risk_text = ', '.join(risk_reasons) or 'no major risk flags'
         caption = (
             "🚨 REVIVAL ALERT 🚨\n\n"
             f"🔹 {token.get('name', 'Unknown')} ({token.get('symbol', '???')})\n"
             f"🏆 Grade: {grade}\n"
             f"🔥 Score: {token.get('revival_score', 0):.0f}/100\n"
+            f"🛡 Risk: {risk_score}/100 {risk_label} ({risk_text})\n"
             f"🎯 {reasons}\n\n"
             f"💰 Price: ${token.get('price', 0):,.8f}\n"
             f"📈 Volume 24h: ${token.get('volume_24h', 0):,.0f}\n"

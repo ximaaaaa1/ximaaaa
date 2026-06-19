@@ -529,6 +529,7 @@ def build_state_payload():
         "last_scan_at": state.get("last_scan_at"),
         "last_scan_found": state.get("last_scan_found", 0),
         "last_scan_ready": state.get("last_scan_ready", 0),
+        "api_health": state.get("api_health") or {},
         "tokens": tokens,
         "alerts": alerts,
         "settings": dashboard_settings,
@@ -591,6 +592,33 @@ async def api_note(request):
         notes.pop(address, None)
     save_state(state)
     return web.json_response({"address": address, "note": note})
+
+
+async def api_action(request):
+    data = await request.json()
+    action_type = str(data.get("type") or "")
+    allowed = {"force_scan", "test_alert", "set_paper_size", "mute_token"}
+    if action_type not in allowed:
+        raise web.HTTPBadRequest(text="Invalid action")
+    action = {
+        "type": action_type,
+        "created_at": datetime.utcnow().isoformat(),
+    }
+    if action_type == "set_paper_size":
+        action["value"] = _num(data.get("value"))
+        if action["value"] <= 0:
+            raise web.HTTPBadRequest(text="Invalid paper size")
+    if action_type == "mute_token":
+        address = "".join(ch for ch in str(data.get("address") or "") if ch.isalnum())
+        if not address:
+            raise web.HTTPBadRequest(text="Invalid address")
+        action["address"] = address
+    state = load_state()
+    actions = state.setdefault("dashboard_actions", [])
+    actions.append(action)
+    state["dashboard_actions"] = actions[-25:]
+    save_state(state)
+    return web.json_response({"ok": True, "action": action})
 
 
 async def api_export(request):
@@ -1594,6 +1622,17 @@ HTML = r"""<!doctype html>
       </section>
 
       <section class="side-section">
+        <h3>Telegram Controls</h3>
+        <div class="control-grid" id="telegramControls"></div>
+        <div id="controlStatus" class="muted"></div>
+      </section>
+
+      <section class="side-section">
+        <h3>API Health</h3>
+        <div id="apiHealth"></div>
+      </section>
+
+      <section class="side-section">
         <h3>Notes</h3>
         <textarea class="note-box" id="tokenNote" placeholder="Token note"></textarea>
         <div class="token-actions"><button id="saveNote" type="button">Save note</button></div>
@@ -1798,6 +1837,8 @@ HTML = r"""<!doctype html>
       renderBacktestLab();
       renderPaperJournal();
       renderSettings();
+      renderTelegramControls();
+      renderApiHealth();
       renderNote();
       renderFeed();
       renderAlerts();
@@ -1844,6 +1885,7 @@ HTML = r"""<!doctype html>
           renderRows();
           renderDetail();
           renderAnalytics();
+          renderTelegramControls();
           renderNote();
         };
       });
@@ -2127,6 +2169,7 @@ HTML = r"""<!doctype html>
           selected = row.dataset.address;
           renderRows();
           renderDetail();
+          renderTelegramControls();
         };
       });
     }
@@ -2220,6 +2263,51 @@ HTML = r"""<!doctype html>
           renderSettings();
         };
       }
+    }
+
+    async function queueAction(type, extra = {}) {
+      const res = await fetch('/api/action', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({type, ...extra})
+      });
+      if (!res.ok) {
+        $('controlStatus').textContent = 'Action failed';
+        return;
+      }
+      $('controlStatus').textContent = 'Queued for bot';
+      setTimeout(() => $('controlStatus').textContent = '', 2400);
+    }
+
+    function renderTelegramControls() {
+      const t = state.tokens.find(x => x.address === selected) || state.tokens[0];
+      const paperSize = (state.settings || {}).paper_size || 1000;
+      $('telegramControls').innerHTML = `
+        <button id="forceScan" type="button">Force scan</button>
+        <button id="sendTestAlert" type="button">Test alert</button>
+        <label>Paper size<input id="dashPaperSize" value="${esc(paperSize)}" /></label>
+        <button id="savePaperSizeAction" type="button">Set paper</button>
+        <button id="muteSelected" type="button"${t ? '' : ' disabled'}>Mute selected</button>
+      `;
+      $('forceScan').onclick = () => queueAction('force_scan');
+      $('sendTestAlert').onclick = () => queueAction('test_alert');
+      $('savePaperSizeAction').onclick = () => queueAction('set_paper_size', {value: $('dashPaperSize').value});
+      $('muteSelected').onclick = () => {
+        const token = state.tokens.find(x => x.address === selected) || state.tokens[0];
+        if (token) queueAction('mute_token', {address: token.address});
+      };
+    }
+
+    function renderApiHealth() {
+      const health = state.api_health || {};
+      const entries = Object.entries(health);
+      $('apiHealth').innerHTML = entries.map(([source, item]) => `
+        <div class="metric-line">
+          <span>${esc(source)}</span>
+          <b class="${item.ok === false ? 'negative' : 'positive'}">${item.ok === false ? 'degraded' : 'ok'} · ${Number(item.errors || 0)} errors</b>
+        </div>
+        ${item.last_error ? `<div class="alert-item">${esc(item.last_error)}</div>` : ''}
+      `).join('') || '<div class="alert-item">No API health data yet</div>';
     }
 
     function renderNote() {
@@ -2509,6 +2597,7 @@ def main():
     app.router.add_get("/api/state", api_state)
     app.router.add_route("*", "/api/settings", api_settings)
     app.router.add_post("/api/note", api_note)
+    app.router.add_post("/api/action", api_action)
     app.router.add_get("/api/export", api_export)
     app.router.add_get("/api/pair/{pair}", api_pair)
     app.router.add_get("/api/stream", api_stream)
