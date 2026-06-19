@@ -208,7 +208,39 @@ def _candle_price_at_or_after(candles, target_ts):
     return _num(sorted_candles[-1].get("close")) if sorted_candles else None
 
 
-def build_alert_backtests(tokens, raw_alerts):
+def _pnl(price, entry):
+    return ((price / entry) - 1) * 100 if price and entry else None
+
+
+def _alert_window_stats(candles, alert_ts, entry):
+    if not candles or not alert_ts or not entry:
+        return {}
+    future = [
+        c for c in candles
+        if c.get("time") and _num(c.get("time")) >= alert_ts
+    ]
+    if not future:
+        return {}
+    highs = [_num(c.get("high") or c.get("close")) for c in future if _num(c.get("high") or c.get("close"))]
+    lows = [_num(c.get("low") or c.get("close")) for c in future if _num(c.get("low") or c.get("close"))]
+    return {
+        "max_profit": round(_pnl(max(highs), entry) or 0, 2) if highs else None,
+        "max_drawdown": round(_pnl(min(lows), entry) or 0, 2) if lows else None,
+    }
+
+
+def _backtest_stats(rows):
+    completed = [row for row in rows if row.get("1h") is not None]
+    wins = sum(1 for row in completed if _num(row.get("1h")) > 0)
+    return {
+        "count": len(rows),
+        "completed_1h": len(completed),
+        "win_rate_1h": round((wins / len(completed)) * 100, 1) if completed else 0,
+        "avg_1h": round(sum(_num(row.get("1h")) for row in completed) / len(completed), 2) if completed else 0,
+    }
+
+
+def build_alert_backtests(tokens, raw_alerts, paper_size=100):
     token_by_address = {token.get("address"): token for token in tokens}
     horizons = [
         ("5m", 5 * 60),
@@ -243,22 +275,69 @@ def build_alert_backtests(tokens, raw_alerts):
             "alert_time": alert.get("alert_time"),
             "entry": entry,
             "available": True,
+            "grade": token.get("signal_grade"),
+            "quality": token.get("quality"),
+            "risk_score": token.get("risk_score"),
+            "hot_score": token.get("hot_score"),
+            "ath_market_cap": token.get("ath_market_cap"),
+            "drop_from_ath": token.get("drop_from_ath"),
+            "liquidity": token.get("liquidity"),
+            "volume_24h": token.get("volume_24h"),
+            "buys_24h": token.get("buys_24h"),
+            "sells_24h": token.get("sells_24h"),
+            "url": token.get("url"),
         }
         for label, seconds in horizons:
             price = _candle_price_at_or_after(candles, alert_ts + seconds)
-            pnl = ((price / entry) - 1) * 100 if price else None
+            pnl = _pnl(price, entry)
             result[label] = round(pnl, 2) if pnl is not None else None
+        result.update(_alert_window_stats(candles, alert_ts, entry))
         if result.get("1h") is not None:
             completed_1h.append(result["1h"])
         rows.append(result)
 
-    wins = sum(1 for pnl in completed_1h if pnl > 0)
+    completed_rows = [row for row in rows if row.get("1h") is not None]
+    equity = []
+    running = 0
+    for row in sorted(completed_rows, key=lambda item: str(item.get("alert_time") or "")):
+        running += paper_size * _num(row.get("1h")) / 100
+        equity.append({
+            "time": row.get("alert_time"),
+            "symbol": row.get("symbol"),
+            "pnl": round(_num(row.get("1h")), 2),
+            "equity": round(running, 2),
+        })
+
+    base_stats = _backtest_stats(rows)
+    recommendations = []
+    filters = [
+        ("Only ready tokens", lambda row: _num(row.get("ath_market_cap")) >= 100_000 and _num(row.get("drop_from_ath")) >= 70),
+        ("Liquidity $5K+", lambda row: _num(row.get("liquidity")) >= 5_000),
+        ("Volume $50K+", lambda row: _num(row.get("volume_24h")) >= 50_000),
+        ("Risk under 60", lambda row: _num(row.get("risk_score")) < 60),
+        ("Grade A/A+", lambda row: row.get("grade") in {"A", "A+"}),
+        ("Buyers dominate", lambda row: _num(row.get("buys_24h")) >= _num(row.get("sells_24h"))),
+    ]
+    for label, fn in filters:
+        subset = [row for row in rows if fn(row)]
+        stats = _backtest_stats(subset)
+        if stats["completed_1h"] >= 3:
+            recommendations.append({
+                "label": label,
+                "count": stats["completed_1h"],
+                "win_rate_1h": stats["win_rate_1h"],
+                "avg_1h": stats["avg_1h"],
+                "edge": round(stats["avg_1h"] - base_stats["avg_1h"], 2),
+            })
+    recommendations.sort(key=lambda item: (item["edge"], item["win_rate_1h"], item["count"]), reverse=True)
+
     return {
-        "rows": rows[:20],
-        "count": len(rows),
-        "completed_1h": len(completed_1h),
-        "win_rate_1h": round((wins / len(completed_1h)) * 100, 1) if completed_1h else 0,
-        "avg_1h": round(sum(completed_1h) / len(completed_1h), 2) if completed_1h else 0,
+        **base_stats,
+        "rows": rows,
+        "equity": equity,
+        "best": sorted(completed_rows, key=lambda row: _num(row.get("1h")), reverse=True)[:5],
+        "worst": sorted(completed_rows, key=lambda row: _num(row.get("1h")))[:5],
+        "recommendations": recommendations[:5],
     }
 
 
@@ -399,7 +478,7 @@ def build_state_payload():
             "market_cap": alert.get("market_cap"),
         })
     paper = build_paper_summary(tokens, alerts, _num(dashboard_settings.get("paper_size")) or 100)
-    alert_backtest = build_alert_backtests(tokens, raw_alerts)
+    alert_backtest = build_alert_backtests(tokens, raw_alerts, _num(dashboard_settings.get("paper_size")) or 100)
     return {
         "version": state.get("version"),
         "last_scan_at": state.get("last_scan_at"),
@@ -788,6 +867,78 @@ HTML = r"""<!doctype html>
       background: rgba(12, 17, 24, .92);
       overflow: hidden;
     }
+    .lab {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: rgba(12, 17, 24, .92);
+      margin-top: 12px;
+      overflow: hidden;
+    }
+    .lab-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      padding: 12px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(10, 15, 22, .9);
+    }
+    .lab-head p {
+      color: var(--muted);
+      font-size: 12px;
+      margin-top: 3px;
+    }
+    .lab-controls {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .lab-body {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(260px, .9fr);
+      gap: 12px;
+      padding: 12px;
+    }
+    .equity-panel,
+    .ranking-panel,
+    .recommend-panel {
+      border: 1px solid rgba(38, 50, 68, .75);
+      border-radius: 8px;
+      background: rgba(17, 24, 34, .72);
+      padding: 10px;
+      min-width: 0;
+    }
+    .equity-chart {
+      width: 100%;
+      height: 180px;
+      display: block;
+      margin-top: 8px;
+    }
+    .backtest-table {
+      max-height: 360px;
+      overflow: auto;
+      border-top: 1px solid rgba(38, 50, 68, .75);
+    }
+    .backtest-table table {
+      min-width: 980px;
+    }
+    .mini-list {
+      display: grid;
+      gap: 7px;
+      margin-top: 8px;
+    }
+    .mini-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: center;
+      border-bottom: 1px solid rgba(38, 50, 68, .55);
+      padding-bottom: 7px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .mini-row b { color: var(--text); }
     .table-wrap { overflow: auto; max-height: calc(100vh - 250px); }
     table {
       width: 100%;
@@ -1221,6 +1372,7 @@ HTML = r"""<!doctype html>
         min-height: 480px;
       }
       .kv { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .lab-body { grid-template-columns: 1fr; }
     }
     @media (max-width: 820px) {
       header {
@@ -1311,6 +1463,66 @@ HTML = r"""<!doctype html>
           </table>
         </div>
       </section>
+
+      <section class="lab">
+        <div class="lab-head">
+          <div>
+            <h3>Alert Lab</h3>
+            <p>Backtest алертов, equity curve и правила, которые улучшают сигнал.</p>
+          </div>
+          <div class="lab-controls">
+            <select id="btHorizon">
+              <option value="1h">1h PnL</option>
+              <option value="5m">5m PnL</option>
+              <option value="15m">15m PnL</option>
+              <option value="6h">6h PnL</option>
+            </select>
+            <select id="btFilter">
+              <option value="">All alerts</option>
+              <option value="ready">Ready only</option>
+              <option value="clean">Clean risk</option>
+              <option value="liquid">Liquidity $5K+</option>
+              <option value="buyers">Buyers dominate</option>
+              <option value="grade">Grade A/A+</option>
+            </select>
+          </div>
+        </div>
+        <div class="lab-body">
+          <div class="equity-panel">
+            <div id="btSummary"></div>
+            <canvas class="equity-chart" id="equityChart"></canvas>
+          </div>
+          <div class="recommend-panel">
+            <h3>Rule Optimizer</h3>
+            <div class="mini-list" id="btRecommendations"></div>
+          </div>
+          <div class="ranking-panel">
+            <h3>Best / Worst</h3>
+            <div class="mini-list" id="btRankings"></div>
+          </div>
+        </div>
+        <div class="backtest-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Alert</th>
+                <th>Entry</th>
+                <th>5m</th>
+                <th>15m</th>
+                <th>1h</th>
+                <th>6h</th>
+                <th>Max</th>
+                <th>DD</th>
+                <th>Risk</th>
+                <th>ATH</th>
+                <th>Liq</th>
+                <th>Vol</th>
+              </tr>
+            </thead>
+            <tbody id="btRows"></tbody>
+          </table>
+        </div>
+      </section>
     </main>
 
     <aside>
@@ -1374,6 +1586,8 @@ HTML = r"""<!doctype html>
     let eventSource = null;
     let chartVersion = Date.now();
     let chartAnimationId = null;
+    let btHorizon = '1h';
+    let btFilter = '';
 
     const $ = id => document.getElementById(id);
     const gradeClass = grade => String(grade || 'C').toLowerCase().replace('+', 'p');
@@ -1531,6 +1745,7 @@ HTML = r"""<!doctype html>
       renderDetail();
       renderAnalytics();
       renderAlertBacktest();
+      renderBacktestLab();
       renderSettings();
       renderNote();
       renderFeed();
@@ -1758,6 +1973,144 @@ HTML = r"""<!doctype html>
         </div>
       `).join('') || '<div class="alert-item">No alert backtest data yet</div>';
       $('alertBacktest').innerHTML = head + body;
+    }
+
+    function filteredBacktests() {
+      const rows = ((state.alert_backtest || {}).rows || []).filter(row => row.available !== false);
+      return rows.filter(row => {
+        if (btFilter === 'ready') return Number(row.ath_market_cap || 0) >= 100000 && Number(row.drop_from_ath || 0) >= 70;
+        if (btFilter === 'clean') return Number(row.risk_score || 0) < 60;
+        if (btFilter === 'liquid') return Number(row.liquidity || 0) >= 5000;
+        if (btFilter === 'buyers') return Number(row.buys_24h || 0) >= Number(row.sells_24h || 0);
+        if (btFilter === 'grade') return row.grade === 'A' || row.grade === 'A+';
+        return true;
+      });
+    }
+
+    function backtestSummary(rows, horizon) {
+      const done = rows.filter(row => row[horizon] !== null && row[horizon] !== undefined);
+      const wins = done.filter(row => Number(row[horizon]) > 0).length;
+      const avg = done.length ? done.reduce((sum, row) => sum + Number(row[horizon] || 0), 0) / done.length : 0;
+      const best = done.length ? Math.max(...done.map(row => Number(row[horizon] || 0))) : 0;
+      const worst = done.length ? Math.min(...done.map(row => Number(row[horizon] || 0))) : 0;
+      return { done, wins, avg, best, worst, winRate: done.length ? wins / done.length * 100 : 0 };
+    }
+
+    function renderBacktestLab() {
+      const rows = filteredBacktests();
+      const summary = backtestSummary(rows, btHorizon);
+      $('btSummary').innerHTML = `
+        <div class="metric-line"><span>Trades</span><b>${summary.done.length} / ${rows.length}</b></div>
+        <div class="metric-line"><span>Win rate</span><b>${summary.winRate.toFixed(1)}%</b></div>
+        <div class="metric-line"><span>Avg ${esc(btHorizon)}</span><b class="${summary.avg >= 0 ? 'positive' : 'negative'}">${pnlText(summary.avg)}</b></div>
+        <div class="metric-line"><span>Best / Worst</span><b>${pnlText(summary.best)} / ${pnlText(summary.worst)}</b></div>
+      `;
+
+      const sorted = [...summary.done].sort((a, b) => String(a.alert_time || '').localeCompare(String(b.alert_time || '')));
+      drawEquity(sorted, btHorizon);
+
+      const recs = (state.alert_backtest || {}).recommendations || [];
+      $('btRecommendations').innerHTML = recs.map(item => `
+        <div class="mini-row">
+          <span><b>${esc(item.label)}</b><br>${item.count} checked · edge ${pnlText(item.edge)}</span>
+          <span class="${Number(item.avg_1h || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(item.avg_1h)}<br>${Number(item.win_rate_1h || 0).toFixed(0)}%</span>
+        </div>
+      `).join('') || '<div class="mini-row"><span>Нужно больше алертов для рекомендаций</span><span>limited</span></div>';
+
+      const best = [...summary.done].sort((a, b) => Number(b[btHorizon] || 0) - Number(a[btHorizon] || 0)).slice(0, 3);
+      const worst = [...summary.done].sort((a, b) => Number(a[btHorizon] || 0) - Number(b[btHorizon] || 0)).slice(0, 3);
+      $('btRankings').innerHTML = `
+        ${best.map(row => `<div class="mini-row"><span><b>${esc(row.symbol || '???')}</b><br>${esc(row.alert_time || '')}</span><span class="positive">${pnlText(row[btHorizon])}</span></div>`).join('')}
+        ${worst.map(row => `<div class="mini-row"><span><b>${esc(row.symbol || '???')}</b><br>${esc(row.alert_time || '')}</span><span class="negative">${pnlText(row[btHorizon])}</span></div>`).join('')}
+      ` || '<div class="mini-row"><span>Пока нет сделок</span><span>limited</span></div>';
+
+      $('btRows').innerHTML = rows.slice(0, 80).map(row => {
+        const horizonValue = Number(row[btHorizon] || 0);
+        return `
+          <tr data-address="${esc(row.address || '')}">
+            <td><b>${esc(row.symbol || '???')}</b><br><span class="muted">${esc(row.alert_time || '')}</span></td>
+            <td>${priceFmt(row.entry)}</td>
+            <td class="${Number(row['5m'] || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(row['5m'])}</td>
+            <td class="${Number(row['15m'] || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(row['15m'])}</td>
+            <td class="${Number(row['1h'] || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(row['1h'])}</td>
+            <td class="${Number(row['6h'] || 0) >= 0 ? 'positive' : 'negative'}">${pnlText(row['6h'])}</td>
+            <td class="positive">${pnlText(row.max_profit)}</td>
+            <td class="negative">${pnlText(row.max_drawdown)}</td>
+            <td>${Number(row.risk_score || 0).toFixed(0)}</td>
+            <td>${compact(row.ath_market_cap)}</td>
+            <td>${compact(row.liquidity)}</td>
+            <td>${compact(row.volume_24h)}</td>
+          </tr>
+        `;
+      }).join('') || '<tr><td colspan="12" class="muted">No alert backtest data yet</td></tr>';
+
+      document.querySelectorAll('#btRows tr[data-address]').forEach(row => {
+        row.onclick = () => {
+          selected = row.dataset.address;
+          renderRows();
+          renderDetail();
+        };
+      });
+    }
+
+    function drawEquity(rows, horizon) {
+      const canvas = $('equityChart');
+      if (!canvas) return;
+      const box = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const width = Math.max(320, Math.floor(box.width));
+      const height = Math.max(160, Math.floor(box.height));
+      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = 'rgba(7, 11, 16, .72)';
+      ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = 'rgba(145, 160, 180, .14)';
+      for (let i = 1; i < 4; i++) {
+        const y = height * i / 4;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+      if (!rows.length) {
+        ctx.fillStyle = 'rgba(145, 160, 180, .9)';
+        ctx.fillText('Waiting for alert history', 12, 26);
+        return;
+      }
+      let running = 0;
+      const values = rows.map(row => {
+        running += Number(row[horizon] || 0);
+        return running;
+      });
+      const min = Math.min(0, ...values);
+      const max = Math.max(0, ...values);
+      const span = Math.max(max - min, 1);
+      const xFor = i => values.length === 1 ? 10 : 10 + (width - 20) * i / (values.length - 1);
+      const yFor = value => 12 + (height - 28) * (1 - (value - min) / span);
+      const zeroY = yFor(0);
+      ctx.strokeStyle = 'rgba(145, 160, 180, .3)';
+      ctx.beginPath();
+      ctx.moveTo(0, zeroY);
+      ctx.lineTo(width, zeroY);
+      ctx.stroke();
+      ctx.strokeStyle = values[values.length - 1] >= 0 ? '#18c98b' : '#ef5350';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      values.forEach((value, i) => {
+        const x = xFor(i);
+        const y = yFor(value);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.fillStyle = '#edf3fb';
+      ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillText(`Cumulative ${horizon}: ${pnlText(values[values.length - 1])}`, 12, 22);
     }
 
     function renderSettings() {
@@ -1994,6 +2347,14 @@ HTML = r"""<!doctype html>
     $('refresh').onclick = load;
     $('search').oninput = render;
     $('grade').onchange = render;
+    $('btHorizon').onchange = event => {
+      btHorizon = event.target.value;
+      renderBacktestLab();
+    };
+    $('btFilter').onchange = event => {
+      btFilter = event.target.value;
+      renderBacktestLab();
+    };
     $('onlyReady').onclick = () => {
       readyOnly = !readyOnly;
       $('onlyReady').classList.toggle('active', readyOnly);
