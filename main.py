@@ -62,7 +62,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-19-paper-telegram"
+APP_VERSION = "revival-detector-fix-2026-06-19-paper-alert-snapshot"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -274,6 +274,13 @@ class RevivalDetectorBot:
             'status': 'open',
             'revival_score': token.get('revival_score'),
             'grade': token.get('signal_grade') or self._grade_token(token),
+            'signal_reasons': token.get('signal_reasons') or [],
+            'ath_market_cap': token.get('ath_market_cap'),
+            'drop_from_ath': token.get('drop_from_ath'),
+            'volume_24h': token.get('volume_24h'),
+            'liquidity': token.get('liquidity'),
+            'buys_24h': token.get('buys_24h'),
+            'sells_24h': token.get('sells_24h'),
             'url': token.get('url') or f"https://dexscreener.com/solana/{address}",
         })
         self.paper_journal = self.paper_journal[:200]
@@ -285,7 +292,37 @@ class RevivalDetectorBot:
             if address and alert_time:
                 self._record_paper_trade(address, alert, alert_time)
 
+    def _hydrate_paper_alert_snapshot(self):
+        alert_by_id = {
+            f"{alert.get('address')}:{alert.get('alert_time')}": alert
+            for alert in self.alerts
+            if alert.get('address') and alert.get('alert_time')
+        }
+        fields = [
+            'signal_reasons',
+            'ath_market_cap',
+            'drop_from_ath',
+            'volume_24h',
+            'liquidity',
+            'buys_24h',
+            'sells_24h',
+            'revival_score',
+            'grade',
+            'url',
+        ]
+        for trade in self.paper_journal:
+            alert = alert_by_id.get(trade.get('id')) or self.monitored_tokens.get(trade.get('address')) or {}
+            if not alert:
+                continue
+            for field in fields:
+                if not trade.get(field) and alert.get(field) is not None:
+                    if field == 'grade':
+                        trade[field] = alert.get('signal_grade') or self._grade_token(alert)
+                    else:
+                        trade[field] = alert.get(field)
+
     def _update_paper_journal(self):
+        self._hydrate_paper_alert_snapshot()
         now_ts = time.time()
         for trade in self.paper_journal:
             token = self.monitored_tokens.get(trade.get('address')) or {}
@@ -315,6 +352,17 @@ class RevivalDetectorBot:
             return "waiting"
         return f"{value:+.1f}%"
 
+    def _format_entry_price(self, value) -> str:
+        try:
+            value = float(value or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value <= 0:
+            return "limited"
+        if value < 0.01:
+            return f"${value:.8f}"
+        return self._format_money(value)
+
     def _paper_summary(self) -> Dict:
         positions = self.paper_journal
         live_pnl = sum(float(trade.get('current_pnl') or 0) for trade in positions)
@@ -334,15 +382,22 @@ class RevivalDetectorBot:
         symbol = trade.get('symbol') or '???'
         grade = trade.get('grade') or 'C'
         score = self.api_client._to_float(trade.get('revival_score'), 0)
+        entry_price = self.api_client._to_float(trade.get('entry_price'), 0)
         current = self._format_pnl(trade.get('current_pnl'))
         pnl_1h = self._format_pnl(trade.get('pnl_1h'))
         pnl_6h = self._format_pnl(trade.get('pnl_6h'))
         status = trade.get('status') or 'open'
         entry_time = trade.get('entry_time') or 'unknown'
+        reasons = ", ".join((trade.get('signal_reasons') or [])[:3]) or "alert snapshot"
+        buys = self.api_client._to_float(trade.get('buys_24h'), 0)
+        sells = self.api_client._to_float(trade.get('sells_24h'), 0)
         return (
             f"{index}. {symbol} [{grade}] score {score:.0f}\n"
+            f"   Alert: {reasons}\n"
+            f"   Entry: {self._format_entry_price(entry_price)} | ATH: {self._format_money(trade.get('ath_market_cap'))} | Drop: {self._format_percent(trade.get('drop_from_ath'))}\n"
+            f"   Vol: {self._format_money(trade.get('volume_24h'))} | Liq: {self._format_money(trade.get('liquidity'))} | B/S: {buys:.0f}/{sells:.0f}\n"
             f"   Now: {current} | 1h: {pnl_1h} | 6h: {pnl_6h}\n"
-            f"   Status: {status} | Entry: {entry_time}"
+            f"   Status: {status} | Time: {entry_time}"
         )
 
     async def _send_paper_page(self, update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 1):
@@ -358,7 +413,7 @@ class RevivalDetectorBot:
             )
             return
 
-        per_page = 5
+        per_page = 4
         total_pages = max(1, (len(self.paper_journal) + per_page - 1) // per_page)
         page = min(max(page, 1), total_pages)
         start = (page - 1) * per_page
