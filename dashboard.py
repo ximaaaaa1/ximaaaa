@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import mimetypes
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiohttp import ClientSession, web
@@ -181,6 +182,86 @@ def token_backtest(token):
     }
 
 
+def _parse_iso_time(value):
+    if not value:
+        return None
+    try:
+        normalized = str(value).replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def _candle_price_at_or_after(candles, target_ts):
+    if not target_ts:
+        return None
+    sorted_candles = sorted(
+        [c for c in candles if c.get("time") and c.get("close")],
+        key=lambda c: c["time"],
+    )
+    for candle in sorted_candles:
+        if _num(candle.get("time")) >= target_ts:
+            return _num(candle.get("close"))
+    return _num(sorted_candles[-1].get("close")) if sorted_candles else None
+
+
+def build_alert_backtests(tokens, raw_alerts):
+    token_by_address = {token.get("address"): token for token in tokens}
+    horizons = [
+        ("5m", 5 * 60),
+        ("15m", 15 * 60),
+        ("1h", 60 * 60),
+        ("6h", 6 * 60 * 60),
+    ]
+    rows = []
+    completed_1h = []
+
+    for alert in (raw_alerts or [])[:50]:
+        address = alert.get("address")
+        token = token_by_address.get(address)
+        if not token:
+            continue
+        entry = _num(alert.get("price")) or _num(alert.get("market_cap")) or _num(token.get("price"))
+        alert_ts = _parse_iso_time(alert.get("alert_time"))
+        candles = token.get("chart_ohlcv") or []
+        if not entry or not alert_ts or not candles:
+            rows.append({
+                "symbol": alert.get("symbol") or token.get("symbol"),
+                "address": address,
+                "alert_time": alert.get("alert_time"),
+                "entry": entry,
+                "available": False,
+            })
+            continue
+
+        result = {
+            "symbol": alert.get("symbol") or token.get("symbol"),
+            "address": address,
+            "alert_time": alert.get("alert_time"),
+            "entry": entry,
+            "available": True,
+        }
+        for label, seconds in horizons:
+            price = _candle_price_at_or_after(candles, alert_ts + seconds)
+            pnl = ((price / entry) - 1) * 100 if price else None
+            result[label] = round(pnl, 2) if pnl is not None else None
+        if result.get("1h") is not None:
+            completed_1h.append(result["1h"])
+        rows.append(result)
+
+    wins = sum(1 for pnl in completed_1h if pnl > 0)
+    return {
+        "rows": rows[:20],
+        "count": len(rows),
+        "completed_1h": len(completed_1h),
+        "win_rate_1h": round((wins / len(completed_1h)) * 100, 1) if completed_1h else 0,
+        "avg_1h": round(sum(completed_1h) / len(completed_1h), 2) if completed_1h else 0,
+    }
+
+
 def build_paper_summary(tokens, alerts, paper_size):
     token_by_address = {token.get("address"): token for token in tokens}
     positions = []
@@ -304,8 +385,9 @@ def build_state_payload():
         reverse=True,
     )
 
+    raw_alerts = state.get("alerts") or []
     alerts = []
-    for alert in (state.get("alerts") or [])[:60]:
+    for alert in raw_alerts[:60]:
         alerts.append({
             "symbol": alert.get("symbol"),
             "name": alert.get("name"),
@@ -317,6 +399,7 @@ def build_state_payload():
             "market_cap": alert.get("market_cap"),
         })
     paper = build_paper_summary(tokens, alerts, _num(dashboard_settings.get("paper_size")) or 100)
+    alert_backtest = build_alert_backtests(tokens, raw_alerts)
     return {
         "version": state.get("version"),
         "last_scan_at": state.get("last_scan_at"),
@@ -326,6 +409,7 @@ def build_state_payload():
         "alerts": alerts,
         "settings": dashboard_settings,
         "paper": paper,
+        "alert_backtest": alert_backtest,
         "summary": {
             "watchlist": len(tokens),
             "ready": sum(1 for token in tokens if token.get("ready")),
@@ -1238,6 +1322,11 @@ HTML = r"""<!doctype html>
       </section>
 
       <section class="side-section">
+        <h3>Alert Backtest</h3>
+        <div id="alertBacktest"></div>
+      </section>
+
+      <section class="side-section">
         <h3>Settings</h3>
         <div class="control-grid" id="settingsPanel"></div>
       </section>
@@ -1441,6 +1530,7 @@ HTML = r"""<!doctype html>
       renderRows();
       renderDetail();
       renderAnalytics();
+      renderAlertBacktest();
       renderSettings();
       renderNote();
       renderFeed();
@@ -1646,6 +1736,28 @@ HTML = r"""<!doctype html>
         <div class="metric-line"><span>Paper PnL</span><b>${Number(paper.total_pnl || 0) >= 0 ? '+' : ''}$${Number(paper.total_pnl || 0).toFixed(2)}</b></div>
         <div class="metric-line"><span>Paper win rate</span><b>${Number(paper.win_rate || 0).toFixed(1)}% / ${paper.count || 0} trades</b></div>
       `;
+    }
+
+    function pnlText(value) {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return 'limited';
+      const n = Number(value);
+      return `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`;
+    }
+
+    function renderAlertBacktest() {
+      const bt = state.alert_backtest || {};
+      const rows = bt.rows || [];
+      const head = `
+        <div class="metric-line"><span>1h win rate</span><b>${Number(bt.win_rate_1h || 0).toFixed(1)}% / ${bt.completed_1h || 0}</b></div>
+        <div class="metric-line"><span>Avg 1h PnL</span><b>${pnlText(bt.avg_1h)}</b></div>
+      `;
+      const body = rows.slice(0, 8).map(row => `
+        <div class="alert-item">
+          <b>${esc(row.symbol || '???')}</b> · entry ${priceFmt(row.entry)}
+          <br>5m ${pnlText(row['5m'])} · 15m ${pnlText(row['15m'])} · 1h ${pnlText(row['1h'])} · 6h ${pnlText(row['6h'])}
+        </div>
+      `).join('') || '<div class="alert-item">No alert backtest data yet</div>';
+      $('alertBacktest').innerHTML = head + body;
     }
 
     function renderSettings() {
