@@ -81,6 +81,7 @@ class RevivalDetectorBot:
         self.monitored_tokens: Dict[str, Dict] = {}  # token_address: token_data
         self.alerts = []
         self.alert_cooldowns: Dict[str, float] = {}
+        self.alert_snapshots: Dict[str, Dict] = {}
         self.alert_cooldown_seconds = int(os.getenv('ALERT_COOLDOWN', '3600'))
         self.scan_interval_seconds = int(os.getenv('SCAN_INTERVAL', '300'))
         self.max_monitored_tokens = int(os.getenv('MAX_MONITORED_TOKENS', '1000'))
@@ -203,6 +204,7 @@ class RevivalDetectorBot:
             address: float(timestamp)
             for address, timestamp in (state.get('alert_cooldowns') or {}).items()
         }
+        self.alert_snapshots = state.get('alert_snapshots') or {}
         self.last_scan_at = state.get('last_scan_at')
         self.last_scan_found = int(state.get('last_scan_found') or 0)
         self.last_scan_ready = int(state.get('last_scan_ready') or 0)
@@ -219,12 +221,36 @@ class RevivalDetectorBot:
             'monitored_tokens': self.monitored_tokens,
             'alerts': self.alerts[:50],
             'alert_cooldowns': self.alert_cooldowns,
+            'alert_snapshots': self.alert_snapshots,
             'last_scan_at': self.last_scan_at,
             'last_scan_found': self.last_scan_found,
             'last_scan_ready': self.last_scan_ready,
             'last_daily_report_date': self.last_daily_report_date,
             'version': APP_VERSION
         })
+
+    def _alert_signal_improved(self, address: str, token: Dict) -> bool:
+        previous = self.alert_snapshots.get(address) or {}
+        if not previous:
+            return True
+
+        score = float(token.get('revival_score') or 0)
+        prev_score = float(previous.get('revival_score') or 0)
+        volume = float(token.get('volume_24h') or 0)
+        prev_volume = float(previous.get('volume_24h') or 0)
+        price_h1 = float(token.get('price_change_h1') or 0)
+        prev_price_h1 = float(previous.get('price_change_h1') or 0)
+        buys = float(token.get('buys_24h') or 0)
+        sells = max(float(token.get('sells_24h') or 0), 1)
+        prev_buys = float(previous.get('buys_24h') or 0)
+        prev_sells = max(float(previous.get('sells_24h') or 0), 1)
+
+        return (
+            score >= prev_score + 8
+            or volume >= prev_volume * 1.6
+            or price_h1 >= prev_price_h1 + 12
+            or (buys / sells) >= (prev_buys / prev_sells) + 0.35
+        )
 
     def _update_env_value(self, key: str, value: str):
         env_path = PROJECT_DIR / ".env"
@@ -1371,9 +1397,18 @@ class RevivalDetectorBot:
 
         last_alert_at = self.alert_cooldowns.get(address, 0)
         if not force and time.time() - last_alert_at < self.alert_cooldown_seconds:
-            return
+            if not self._alert_signal_improved(address, token):
+                logger.info("Skipping repeated alert for %s: signal did not improve enough", address)
+                return
 
         self.alert_cooldowns[address] = time.time()
+        self.alert_snapshots[address] = {
+            'revival_score': token.get('revival_score'),
+            'volume_24h': token.get('volume_24h'),
+            'price_change_h1': token.get('price_change_h1'),
+            'buys_24h': token.get('buys_24h'),
+            'sells_24h': token.get('sells_24h'),
+        }
         alert = {
             **token,
             'alert_time': datetime.utcnow().isoformat()

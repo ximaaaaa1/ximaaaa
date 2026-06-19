@@ -3,6 +3,8 @@
 
 import argparse
 import asyncio
+import csv
+import io
 import json
 import mimetypes
 from pathlib import Path
@@ -15,14 +17,30 @@ DATA_DIR = PROJECT_DIR / "data"
 STATE_FILE = DATA_DIR / "state.json"
 CHART_DIR = DATA_DIR / "charts"
 
+DEFAULT_DASHBOARD_SETTINGS = {
+    "min_ath": 100000,
+    "min_drop": 70,
+    "min_liquidity": 5000,
+    "min_volume": 50000,
+    "min_buy_ratio": 1.0,
+    "paper_size": 100,
+}
+
 
 def load_state():
     if not STATE_FILE.exists():
         return {}
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
+        return state if isinstance(state, dict) else {}
     except Exception:
         return {}
+
+
+def save_state(state):
+    tmp_path = STATE_FILE.with_suffix(".dashboard.tmp")
+    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True, default=str))
+    tmp_path.replace(STATE_FILE)
 
 
 def _num(value):
@@ -109,6 +127,96 @@ def token_why(token):
     return ", ".join(parts[:4]) or "waiting for stronger signal"
 
 
+def token_risk(token):
+    risk = 0
+    reasons = []
+    liquidity = _num(token.get("liquidity"))
+    volume_24h = _num(token.get("volume_24h"))
+    buys = _num(token.get("buys_24h"))
+    sells = _num(token.get("sells_24h"))
+    price_h1 = _num(token.get("price_change_h1"))
+    drop = _num(token.get("drop_from_ath"))
+    whale = _num(token.get("largest_whale_percent"))
+
+    if liquidity < 2_500:
+        risk += 28
+        reasons.append("low liquidity")
+    elif liquidity < 5_000:
+        risk += 16
+        reasons.append("thin liquidity")
+    if volume_24h < 5_000:
+        risk += 22
+        reasons.append("weak volume")
+    if sells > buys * 1.35 and sells > 25:
+        risk += 22
+        reasons.append("sells dominate")
+    if price_h1 < -20:
+        risk += 16
+        reasons.append("1h dump")
+    if drop < 70:
+        risk += 10
+        reasons.append("drop not deep enough")
+    if whale >= 25:
+        risk += 24
+        reasons.append("whale risk")
+    return min(100, round(risk)), reasons[:4]
+
+
+def token_backtest(token):
+    candles = _compact_candles(token.get("chart_ohlcv"), limit=120)
+    closes = [c["close"] for c in candles if c.get("close")]
+    if len(closes) < 2:
+        return {"available": False}
+    entry = closes[0]
+    now = closes[-1]
+    max_close = max(closes)
+    min_close = min(closes)
+    return {
+        "available": True,
+        "entry": entry,
+        "now": now,
+        "pnl": ((now / entry) - 1) * 100 if entry else 0,
+        "max_profit": ((max_close / entry) - 1) * 100 if entry else 0,
+        "max_drawdown": ((min_close / entry) - 1) * 100 if entry else 0,
+    }
+
+
+def build_paper_summary(tokens, alerts, paper_size):
+    token_by_address = {token.get("address"): token for token in tokens}
+    positions = []
+    total_pnl = 0
+    wins = 0
+    for alert in alerts:
+        address = alert.get("address")
+        token = token_by_address.get(address)
+        if not token:
+            continue
+        entry = _num(alert.get("price")) or _num(alert.get("market_cap")) or _num(token.get("ath_price"))
+        current = _num(token.get("price")) or _num(token.get("market_cap"))
+        if not entry or not current:
+            continue
+        pnl_pct = ((current / entry) - 1) * 100
+        pnl_usd = paper_size * pnl_pct / 100
+        wins += 1 if pnl_pct > 0 else 0
+        total_pnl += pnl_usd
+        positions.append({
+            "symbol": alert.get("symbol") or token.get("symbol"),
+            "address": address,
+            "entry": entry,
+            "current": current,
+            "pnl_pct": round(pnl_pct, 2),
+            "pnl_usd": round(pnl_usd, 2),
+        })
+    return {
+        "paper_size": paper_size,
+        "positions": positions[:20],
+        "count": len(positions),
+        "wins": wins,
+        "win_rate": round((wins / len(positions)) * 100, 1) if positions else 0,
+        "total_pnl": round(total_pnl, 2),
+    }
+
+
 def _chart_path_for(address):
     safe = "".join(ch for ch in address if ch.isalnum())[:48] or "chart"
     for name in (f"{safe}_candles.png", f"{safe}.png"):
@@ -136,6 +244,11 @@ def _compact_candles(candles, limit=80):
 
 def build_state_payload():
     state = load_state()
+    dashboard_settings = {
+        **DEFAULT_DASHBOARD_SETTINGS,
+        **(state.get("dashboard_settings") or {}),
+    }
+    token_notes = state.get("token_notes") or {}
     tokens = []
     for address, token in (state.get("monitored_tokens") or {}).items():
         token_address = token.get("address") or address
@@ -172,6 +285,9 @@ def build_state_payload():
         item["hot_score"] = token_hot_score(item)
         item["quality"] = token_quality(item)
         item["why"] = token_why(item)
+        item["risk_score"], item["risk_reasons"] = token_risk(item)
+        item["backtest"] = token_backtest(token)
+        item["note"] = token_notes.get(token_address, "")
         chart_name = _chart_path_for(token_address)
         item["local_chart_url"] = f"/charts/{chart_name}" if chart_name else ""
         tokens.append(item)
@@ -197,7 +313,10 @@ def build_state_payload():
             "alert_time": alert.get("alert_time"),
             "revival_score": alert.get("revival_score"),
             "volume_24h": alert.get("volume_24h"),
+            "price": alert.get("price"),
+            "market_cap": alert.get("market_cap"),
         })
+    paper = build_paper_summary(tokens, alerts, _num(dashboard_settings.get("paper_size")) or 100)
     return {
         "version": state.get("version"),
         "last_scan_at": state.get("last_scan_at"),
@@ -205,6 +324,8 @@ def build_state_payload():
         "last_scan_ready": state.get("last_scan_ready", 0),
         "tokens": tokens,
         "alerts": alerts,
+        "settings": dashboard_settings,
+        "paper": paper,
         "summary": {
             "watchlist": len(tokens),
             "ready": sum(1 for token in tokens if token.get("ready")),
@@ -214,6 +335,7 @@ def build_state_payload():
                 if token.get("url") or token.get("pair_address") or token.get("local_chart_url") or token.get("chart_ohlcv")
             ),
             "alerts": len(alerts),
+            "risk_high": sum(1 for token in tokens if _num(token.get("risk_score")) >= 60),
         },
     }
 
@@ -224,6 +346,79 @@ async def index(_request):
 
 async def api_state(_request):
     return web.json_response(build_state_payload())
+
+
+async def api_settings(request):
+    state = load_state()
+    if request.method == "GET":
+        return web.json_response({
+            **DEFAULT_DASHBOARD_SETTINGS,
+            **(state.get("dashboard_settings") or {}),
+        })
+
+    data = await request.json()
+    current = {
+        **DEFAULT_DASHBOARD_SETTINGS,
+        **(state.get("dashboard_settings") or {}),
+    }
+    for key in DEFAULT_DASHBOARD_SETTINGS:
+        if key in data:
+            current[key] = _num(data[key])
+    state["dashboard_settings"] = current
+    save_state(state)
+    return web.json_response(current)
+
+
+async def api_note(request):
+    data = await request.json()
+    address = "".join(ch for ch in str(data.get("address") or "") if ch.isalnum())
+    if not address:
+        raise web.HTTPBadRequest(text="Invalid address")
+    note = str(data.get("note") or "")[:500]
+    state = load_state()
+    notes = state.setdefault("token_notes", {})
+    if note:
+        notes[address] = note
+    else:
+        notes.pop(address, None)
+    save_state(state)
+    return web.json_response({"address": address, "note": note})
+
+
+async def api_export(request):
+    payload = build_state_payload()
+    fmt = request.query.get("fmt", "csv").lower()
+    subset = request.query.get("subset", "tokens").lower()
+
+    if subset == "alerts":
+        rows = payload["alerts"]
+    elif subset == "ready":
+        rows = [token for token in payload["tokens"] if token.get("ready")]
+    else:
+        rows = payload["tokens"]
+
+    if fmt == "json":
+        return web.Response(
+            text=json.dumps(rows, indent=2, default=str),
+            content_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="revival-{subset}.json"'},
+        )
+
+    fields = [
+        "address", "symbol", "name", "quality", "risk_score", "hot_score",
+        "revival_score", "ath_market_cap", "drop_from_ath", "price",
+        "volume_24h", "liquidity", "buys_24h", "sells_24h", "why", "note", "url",
+    ]
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({field: row.get(field, "") for field in fields})
+    return web.Response(
+        text=output.getvalue(),
+        content_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="revival-{subset}.csv"'},
+    )
 
 
 async def api_pair(request):
@@ -853,6 +1048,48 @@ HTML = r"""<!doctype html>
     .token-actions button {
       min-width: 86px;
     }
+    .control-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .control-grid label {
+      display: grid;
+      gap: 4px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .control-grid input {
+      min-width: 0;
+      width: 100%;
+    }
+    .metric-line {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid rgba(38, 50, 68, .65);
+      padding: 7px 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .metric-line b { color: var(--text); }
+    textarea.note-box {
+      width: 100%;
+      min-height: 76px;
+      resize: vertical;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px;
+      font: inherit;
+      font-size: 12px;
+    }
+    .export-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
     .side-section {
       border-top: 1px solid var(--line);
       padding-top: 14px;
@@ -994,6 +1231,31 @@ HTML = r"""<!doctype html>
 
     <aside>
       <div id="detail"></div>
+
+      <section class="side-section">
+        <h3>Risk / Backtest / Paper</h3>
+        <div id="analytics"></div>
+      </section>
+
+      <section class="side-section">
+        <h3>Settings</h3>
+        <div class="control-grid" id="settingsPanel"></div>
+      </section>
+
+      <section class="side-section">
+        <h3>Notes</h3>
+        <textarea class="note-box" id="tokenNote" placeholder="Token note"></textarea>
+        <div class="token-actions"><button id="saveNote" type="button">Save note</button></div>
+      </section>
+
+      <section class="side-section">
+        <h3>Export</h3>
+        <div class="export-row">
+          <a href="/api/export?subset=tokens&fmt=csv">Tokens CSV</a>
+          <a href="/api/export?subset=ready&fmt=csv">Ready CSV</a>
+          <a href="/api/export?subset=alerts&fmt=json">Alerts JSON</a>
+        </div>
+      </section>
 
       <section class="side-section">
         <h3>Live Feed</h3>
@@ -1178,6 +1440,9 @@ HTML = r"""<!doctype html>
       $('statAlerts').textContent = summary.alerts ?? state.alerts.length;
       renderRows();
       renderDetail();
+      renderAnalytics();
+      renderSettings();
+      renderNote();
       renderFeed();
       renderAlerts();
       drawSparklines();
@@ -1222,6 +1487,8 @@ HTML = r"""<!doctype html>
           selected = row.dataset.address;
           renderRows();
           renderDetail();
+          renderAnalytics();
+          renderNote();
         };
       });
       drawSparklines();
@@ -1357,6 +1624,66 @@ HTML = r"""<!doctype html>
           render();
         };
       }
+      renderAnalytics();
+      renderNote();
+    }
+
+    function renderAnalytics() {
+      const t = state.tokens.find(x => x.address === selected) || state.tokens[0];
+      const paper = state.paper || {};
+      if (!t) {
+        $('analytics').innerHTML = '<div class="metric-line">No token selected</div>';
+        return;
+      }
+      const backtest = t.backtest || {};
+      const riskReasons = (t.risk_reasons || []).join(', ') || 'no major risk flags';
+      $('analytics').innerHTML = `
+        <div class="metric-line"><span>Risk score</span><b>${Number(t.risk_score || 0).toFixed(0)}/100</b></div>
+        <div class="metric-line"><span>Risk flags</span><b>${esc(riskReasons)}</b></div>
+        <div class="metric-line"><span>Backtest PnL</span><b>${backtest.available ? Number(backtest.pnl || 0).toFixed(1) + '%' : 'limited'}</b></div>
+        <div class="metric-line"><span>Max profit</span><b>${backtest.available ? Number(backtest.max_profit || 0).toFixed(1) + '%' : 'limited'}</b></div>
+        <div class="metric-line"><span>Max drawdown</span><b>${backtest.available ? Number(backtest.max_drawdown || 0).toFixed(1) + '%' : 'limited'}</b></div>
+        <div class="metric-line"><span>Paper PnL</span><b>${Number(paper.total_pnl || 0) >= 0 ? '+' : ''}$${Number(paper.total_pnl || 0).toFixed(2)}</b></div>
+        <div class="metric-line"><span>Paper win rate</span><b>${Number(paper.win_rate || 0).toFixed(1)}% / ${paper.count || 0} trades</b></div>
+      `;
+    }
+
+    function renderSettings() {
+      const s = state.settings || {};
+      const fields = [
+        ['min_ath', 'Min ATH'],
+        ['min_drop', 'Min drop'],
+        ['min_liquidity', 'Min liquidity'],
+        ['min_volume', 'Min volume'],
+        ['min_buy_ratio', 'Min buy ratio'],
+        ['paper_size', 'Paper size']
+      ];
+      $('settingsPanel').innerHTML = fields.map(([key, label]) => `
+        <label>${label}<input data-setting="${key}" value="${esc(s[key] ?? '')}" /></label>
+      `).join('') + '<button id="saveSettings" type="button">Save settings</button>';
+      const button = $('saveSettings');
+      if (button) {
+        button.onclick = async () => {
+          const data = {};
+          document.querySelectorAll('[data-setting]').forEach(input => {
+            data[input.dataset.setting] = input.value;
+          });
+          const res = await fetch('/api/settings', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(data)
+          });
+          state.settings = await res.json();
+          renderSettings();
+        };
+      }
+    }
+
+    function renderNote() {
+      const t = state.tokens.find(x => x.address === selected) || state.tokens[0];
+      const box = $('tokenNote');
+      if (!box || !t) return;
+      if (document.activeElement !== box) box.value = t.note || '';
     }
 
     async function refreshSelectedToken() {
@@ -1595,6 +1922,20 @@ HTML = r"""<!doctype html>
       $('showIgnored').classList.remove('active');
       render();
     };
+    $('saveNote').onclick = async () => {
+      const t = state.tokens.find(x => x.address === selected) || state.tokens[0];
+      if (!t) return;
+      const note = $('tokenNote').value;
+      const res = await fetch('/api/note', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({address: t.address, note})
+      });
+      const saved = await res.json();
+      t.note = saved.note;
+      renderRows();
+      renderNote();
+    };
     window.addEventListener('resize', resizeDexFrame);
 
     connectStream();
@@ -1615,6 +1956,9 @@ def main():
     app = web.Application()
     app.router.add_get("/", index)
     app.router.add_get("/api/state", api_state)
+    app.router.add_route("*", "/api/settings", api_settings)
+    app.router.add_post("/api/note", api_note)
+    app.router.add_get("/api/export", api_export)
     app.router.add_get("/api/pair/{pair}", api_pair)
     app.router.add_get("/api/stream", api_stream)
     app.router.add_get("/charts/{name}", chart_file)
