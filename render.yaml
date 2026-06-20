@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: revival-detector
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: ./render_start.sh
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: BIRDEYE_API_KEY
+        sync: false
+      - key: DASHBOARD_TOKEN
+        generateValue: true
+      - key: USE_BIRDEYE_API
+        value: true
+      - key: USE_CODEX_API
+        value: false
+      - key: USE_MOCK_DATA
+        value: false
+      - key: SCAN_INTERVAL
+        value: 300
+      - key: REFRESH_EXISTING_LIMIT
+        value: 5
+      - key: ATH_LOOKUP_LIMIT
+        value: 1
+      - key: DEX_PAID_LOOKUP_LIMIT
+        value: 4
+      - key: DEX_PAID_CACHE_TTL
+        value: 86400
+      - key: HOLDER_LOOKUP_LIMIT
+        value: 0
+      - key: API_429_COOLDOWN
+        value: 1800
+      - key: BIRDEYE_429_COOLDOWN
+        value: 120
+      - key: API_HEALTH_DIGEST_COOLDOWN
+        value: 21600
