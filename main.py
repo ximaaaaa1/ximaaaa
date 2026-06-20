@@ -6,6 +6,7 @@ Monitors dead pump.fun tokens and detects revival patterns
 
 import os
 import asyncio
+import fcntl
 import logging
 import time
 import json
@@ -40,6 +41,8 @@ LOG_DIR = PROJECT_DIR / "logs"
 DATA_DIR = PROJECT_DIR / "data"
 CHART_DIR = DATA_DIR / "charts"
 EXPORT_DIR = DATA_DIR / "exports"
+LOCK_FILE = DATA_DIR / "bot.lock"
+LOCK_HANDLE = None
 LOG_DIR.mkdir(exist_ok=True)
 DATA_DIR.mkdir(exist_ok=True)
 CHART_DIR.mkdir(exist_ok=True)
@@ -62,7 +65,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Bot token from environment
 BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
-APP_VERSION = "revival-detector-fix-2026-06-20-api-health-digest"
+APP_VERSION = "revival-detector-fix-2026-06-20-free-api-guard"
 
 DEFAULT_SETTINGS = {
     'min_peak': 100000,
@@ -2028,19 +2031,19 @@ class RevivalDetectorBot:
                             token['alert_ready'] = self.api_client.has_confirmed_ath_revival(token)
                             token['signal_grade'] = self.api_client.signal_grade(token)
 
-                    activity = await self.api_client.monitor_token_activity(address)
-                    historical = await self.api_client.fetch_historical_prices(address)
+                        activity = await self.api_client.monitor_token_activity(address)
+                        historical = await self.api_client.fetch_historical_prices(address)
 
-                    if activity and historical:
-                        score = await self.api_client.detect_revival_pattern(activity, historical)
-                        if score >= 70:  # High confidence revival
-                            alert = {
-                                **token,
-                                **activity,
-                                'revival_score': score,
-                                'alert_time': datetime.utcnow().isoformat()
-                            }
-                            await self._send_candidate_alert(app, address, alert)
+                        if activity and historical:
+                            score = await self.api_client.detect_revival_pattern(activity, historical)
+                            if score >= 70:  # High confidence revival
+                                alert = {
+                                    **token,
+                                    **activity,
+                                    'revival_score': score,
+                                    'alert_time': datetime.utcnow().isoformat()
+                                }
+                                await self._send_candidate_alert(app, address, alert)
 
                 self.last_scan_at = datetime.utcnow().isoformat()
                 self.last_scan_found = len(candidates)
@@ -2259,10 +2262,26 @@ class RevivalDetectorBot:
         logger.info(f"Code version: {APP_VERSION}")
         self.app.run_polling(allowed_updates=Update.ALL_TYPES)
 
+def acquire_single_instance_lock() -> bool:
+    global LOCK_HANDLE
+    LOCK_HANDLE = LOCK_FILE.open("w")
+    try:
+        fcntl.flock(LOCK_HANDLE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logger.error("Another Revival Detector instance is already running. Stop it before starting a new one.")
+        return False
+    LOCK_HANDLE.seek(0)
+    LOCK_HANDLE.truncate()
+    LOCK_HANDLE.write(str(os.getpid()))
+    LOCK_HANDLE.flush()
+    return True
+
 if __name__ == "__main__":
     # Check if bot token is set
     if not BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN not set in environment variables")
+        exit(1)
+    if not acquire_single_instance_lock():
         exit(1)
 
     # Create and run bot

@@ -59,7 +59,9 @@ class APIClient:
         self.token_cache = {}  # address: {data, timestamp}
         self.ath_cache = {}  # pair_address: {data, timestamp}
         self.holder_cache = {}  # token_address: {data, timestamp}
+        self.dex_paid_cache = {}  # token_address: {data, timestamp}
         self.cache_ttl = 300  # 5 minutes cache TTL
+        self.dex_paid_cache_ttl = int(os.getenv('DEX_PAID_CACHE_TTL', '86400'))
 
         # Request configuration
         self.session_timeout = aiohttp.ClientTimeout(total=30)
@@ -76,6 +78,7 @@ class APIClient:
         self.min_buy_sell_ratio = float(os.getenv('MIN_BUY_SELL_RATIO', '1.0'))
         self.ath_lookup_limit = int(os.getenv('ATH_LOOKUP_LIMIT', '2'))
         self.holder_lookup_limit = int(os.getenv('HOLDER_LOOKUP_LIMIT', '2'))
+        self.dex_paid_lookup_limit = int(os.getenv('DEX_PAID_LOOKUP_LIMIT', '5'))
         self.health = {}
         self.rate_limited_until = {}
         self.rate_limit_cooldown_seconds = int(os.getenv('API_429_COOLDOWN', '900'))
@@ -501,6 +504,10 @@ class APIClient:
         }
 
     async def fetch_dex_paid_status(self, token_address: str, chain: str = 'solana') -> Dict:
+        cached = self.dex_paid_cache.get(token_address)
+        if cached and (time.time() - cached['timestamp']) < self.dex_paid_cache_ttl:
+            return cached['data']
+
         url = self.endpoints['dexscreener_orders'].format(chain=chain, address=token_address)
         data = await self._get_json(url)
         orders = []
@@ -517,11 +524,13 @@ class APIClient:
             if order.get('status') == 'approved'
         ]
 
-        return {
+        result = {
             'dex_paid': bool(approved_orders or boosts),
             'dex_paid_orders': len(approved_orders),
             'boosts': len(boosts)
         }
+        self.dex_paid_cache[token_address] = {'data': result, 'timestamp': time.time()}
+        return result
 
     async def fetch_ath_data(self, token: Dict) -> Dict:
         pair_address = token.get('pair_address')
@@ -978,6 +987,9 @@ class APIClient:
             return []
 
         candidates = []
+        ath_lookups = 0
+        holder_lookups = 0
+        dex_paid_lookups = 0
         for chunk_start in range(0, len(tokens), 30):
             chunk = tokens[chunk_start:chunk_start + 30]
             addresses = [token['address'] for token in chunk if token.get('address')]
@@ -1005,11 +1017,19 @@ class APIClient:
                     best_pair_by_token[base_address] = pair
 
             seed_by_address = {token['address']: token for token in chunk if token.get('address')}
-            ath_lookups = 0
-            holder_lookups = 0
             for address, pair in best_pair_by_token.items():
                 details = self._normalize_dexscreener_pair(pair, address)
-                paid_status = await self.fetch_dex_paid_status(address)
+                paid_cached = self.dex_paid_cache.get(address)
+                if paid_cached or dex_paid_lookups < self.dex_paid_lookup_limit:
+                    paid_status = await self.fetch_dex_paid_status(address)
+                    if not paid_cached:
+                        dex_paid_lookups += 1
+                else:
+                    paid_status = {
+                        'dex_paid': False,
+                        'dex_paid_limited': True,
+                        'dex_paid_error': 'DEX paid lookup skipped to protect free API limits'
+                    }
                 details.update(paid_status)
                 score, reasons, data_gaps = self._score_revival_candidate(details)
                 details['revival_score'] = score
