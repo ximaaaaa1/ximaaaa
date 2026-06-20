@@ -948,8 +948,17 @@ class RevivalDetectorBot:
         output_path = CHART_DIR / f"{safe_address}_candles.png"
         return render_candlestick_chart(token, ohlcv, str(output_path))
 
+    def _current_dashboard_url(self) -> str:
+        env_path = PROJECT_DIR / ".env"
+        if env_path.exists():
+            for line in env_path.read_text(errors="ignore").splitlines():
+                if line.startswith("DASHBOARD_URL="):
+                    self.dashboard_url = line.split("=", 1)[1].strip()
+                    break
+        return (self.dashboard_url or "").strip()
+
     def _dashboard_button(self):
-        url = (self.dashboard_url or "").strip()
+        url = self._current_dashboard_url()
         if not url:
             return InlineKeyboardButton("📊 Dashboard", callback_data="status")
         if url.startswith("https://"):
@@ -1283,7 +1292,7 @@ class RevivalDetectorBot:
             f"Cooldown: {self.alert_cooldown_seconds}s\n"
             f"Paper trade size: {self._format_money(self.paper_trade_size)}\n"
             f"Paper start balance: {self._format_money(self.paper_balance)}\n"
-            f"Dashboard URL: {self.dashboard_url or 'not set'}\n"
+            f"Dashboard URL: {self._current_dashboard_url() or 'not set'}\n"
             f"Codex API: {'on' if self.api_client.use_codex_api and self.api_client.codex_api_key else 'off'}"
         )
         await self._send_text(update, context, message)
