@@ -3,8 +3,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-PORT="${DASHBOARD_PORT:-8086}"
-HOST="${DASHBOARD_HOST:-127.0.0.1}"
 ENV_FILE=".env"
 
 if [[ -f "$ENV_FILE" ]]; then
@@ -13,6 +11,9 @@ if [[ -f "$ENV_FILE" ]]; then
   source "$ENV_FILE"
   set +a
 fi
+
+PORT="${DASHBOARD_PORT:-8086}"
+HOST="${DASHBOARD_HOST:-127.0.0.1}"
 
 if [[ -z "${DASHBOARD_TOKEN:-}" ]]; then
   DASHBOARD_TOKEN="$(python3 - <<'PY'
@@ -23,31 +24,43 @@ PY
   printf "\nDASHBOARD_TOKEN=%s\n" "$DASHBOARD_TOKEN" >> "$ENV_FILE"
 fi
 
-if ! command -v npm >/dev/null 2>&1; then
-  echo "npm is required for localtunnel."
+if ! command -v ssh >/dev/null 2>&1; then
+  echo "ssh is required for the public dashboard tunnel."
   exit 1
 fi
 
-export npm_config_cache="${PROJECT_NPM_CACHE:-$PWD/.npm-cache}"
-mkdir -p "$npm_config_cache"
-
 source venv/bin/activate
 
-python dashboard.py --host "$HOST" --port "$PORT" &
-DASH_PID=$!
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  DASH_PID=""
+  echo "Using existing dashboard on http://$HOST:$PORT/?token=$DASHBOARD_TOKEN"
+else
+  python dashboard.py --host "$HOST" --port "$PORT" &
+  DASH_PID=$!
+  echo "Dashboard local: http://$HOST:$PORT/?token=$DASHBOARD_TOKEN"
+fi
 
 cleanup() {
-  kill "$DASH_PID" >/dev/null 2>&1 || true
+  if [[ -n "${DASH_PID:-}" ]]; then
+    kill "$DASH_PID" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
-echo "Dashboard local: http://$HOST:$PORT/?token=$DASHBOARD_TOKEN"
-echo "Starting public HTTPS tunnel..."
+echo "Starting public HTTPS tunnel via localhost.run..."
 
-npx --yes --cache "$npm_config_cache" localtunnel --port "$PORT" --local-host "$HOST" 2>&1 | while IFS= read -r line; do
+ssh \
+  -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null \
+  -o ServerAliveInterval=30 \
+  -R "80:$HOST:$PORT" \
+  nokey@localhost.run 2>&1 | while IFS= read -r line; do
   echo "$line"
-  if [[ "$line" == *"your url is:"* ]]; then
-    PUBLIC_URL="${line##*your url is: }"
+  if [[ "$line" == *"tunneled with tls termination"* ]]; then
+    PUBLIC_URL="$(printf '%s\n' "$line" | python3 -c 'import re,sys; text=sys.stdin.read(); m=re.search(r"https://[A-Za-z0-9.-]+", text); print(m.group(0) if m else "")')"
+    if [[ -z "$PUBLIC_URL" ]]; then
+      continue
+    fi
     python3 - <<PY
 from pathlib import Path
 path = Path("$ENV_FILE")
