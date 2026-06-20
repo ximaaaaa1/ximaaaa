@@ -28,6 +28,8 @@ class APIClient:
         self.pump_fun_api_key = os.getenv('PUMP_FUN_API_KEY')
         self.dexscreener_api_key = os.getenv('DEXSCREENER_API_KEY')
         self.coingecko_api_key = os.getenv('COINGECKO_API_KEY')
+        self.birdeye_api_key = os.getenv('BIRDEYE_API_KEY')
+        self.use_birdeye_api = os.getenv('USE_BIRDEYE_API', '').lower() in {'1', 'true', 'yes', 'on'}
         self.codex_api_key = os.getenv('CODEX_API_KEY')
         self.use_codex_api = os.getenv('USE_CODEX_API', '').lower() in {'1', 'true', 'yes', 'on'}
         self.codex_network_id = int(os.getenv('CODEX_SOLANA_NETWORK_ID', '1399811149'))
@@ -41,6 +43,7 @@ class APIClient:
             'dexscreener_token_pairs': 'https://api.dexscreener.com/token-pairs/v1/{chain}/{address}',
             'dexscreener_orders': 'https://api.dexscreener.com/orders/v1/{chain}/{address}',
             'dexscreener_search': 'https://api.dexscreener.com/latest/dex/search',
+            'birdeye_ohlcv': 'https://public-api.birdeye.so/defi/ohlcv',
             'codex_graphql': 'https://graph.codex.io/graphql',
             'geckoterminal_ohlcv': 'https://api.geckoterminal.com/api/v2/networks/{network}/pools/{pool}/ohlcv/{timeframe}',
             'solana_rpc': os.getenv('SOLANA_RPC_URL', 'https://api.mainnet-beta.solana.com'),
@@ -76,11 +79,13 @@ class APIClient:
         self.health = {}
         self.rate_limited_until = {}
         self.rate_limit_cooldown_seconds = int(os.getenv('API_429_COOLDOWN', '900'))
+        self.birdeye_rate_limit_cooldown_seconds = int(os.getenv('BIRDEYE_429_COOLDOWN', '75'))
         self.monthly_limit_cooldown_seconds = int(os.getenv('API_MONTHLY_LIMIT_COOLDOWN', '86400'))
 
     def _source_from_url(self, url: str) -> str:
         for source in (
             'dexscreener',
+            'birdeye',
             'codex',
             'geckoterminal',
             'solana',
@@ -205,6 +210,55 @@ class APIClient:
         except Exception as e:
             logger.error(f"Unexpected POST {url} error: {str(e)}")
             self._mark_health(source, False, str(e))
+            return None
+
+    async def _get_birdeye_json(self, url: str, **kwargs) -> Any:
+        if not self.birdeye_api_key:
+            return None
+        if self._is_rate_limited('birdeye'):
+            return {'rate_limited': True, 'paused': True}
+
+        await self._ensure_session()
+        params = kwargs.pop('params', None)
+        headers = {
+            **self.headers,
+            'X-API-KEY': self.birdeye_api_key,
+            'x-chain': 'solana'
+        }
+
+        try:
+            async with self.session.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=self.session_timeout,
+                **kwargs
+            ) as response:
+                data = await response.json(content_type=None)
+                if response.status == 200 and isinstance(data, dict) and data.get('success') is not False:
+                    self._mark_health('birdeye', True)
+                    return data
+
+                if isinstance(data, dict):
+                    detail = data.get('message') or data.get('errors') or data
+                else:
+                    detail = data
+                logger.error(f"Birdeye GET failed: {response.status} {detail}")
+                self._mark_health('birdeye', False, f"{response.status} {detail}")
+                if response.status == 429:
+                    self._set_rate_limit_pause('birdeye', self.birdeye_rate_limit_cooldown_seconds)
+                    return {'rate_limited': True}
+                if response.status in {401, 403} and self._is_monthly_limit_error(detail):
+                    self._set_rate_limit_pause('birdeye', self.monthly_limit_cooldown_seconds)
+                    return {'rate_limited': True, 'monthly_limit': True}
+                return None
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            logger.error(f"Birdeye GET error: {str(e)}")
+            self._mark_health('birdeye', False, str(e))
+            return None
+        except Exception as e:
+            logger.error(f"Unexpected Birdeye GET error: {str(e)}")
+            self._mark_health('birdeye', False, str(e))
             return None
 
     async def _post_graphql(self, query: str, variables: Optional[Dict] = None) -> Any:
@@ -494,6 +548,15 @@ class APIClient:
                 }
                 return codex_result
 
+        if self.use_birdeye_api and self.birdeye_api_key and token_address:
+            birdeye_result = await self.fetch_birdeye_ath_data(token)
+            if birdeye_result.get('ath_available'):
+                self.ath_cache[cache_key] = {
+                    'data': birdeye_result,
+                    'timestamp': time.time()
+                }
+                return birdeye_result
+
         if not pair_address:
             return {
                 'ath_available': False,
@@ -564,6 +627,74 @@ class APIClient:
             'timestamp': time.time()
         }
         return ath_result
+
+    async def fetch_birdeye_ath_data(self, token: Dict) -> Dict:
+        token_address = token.get('address')
+        current_price = self._to_float(token.get('price'), 0)
+        market_cap = self._to_float(token.get('market_cap') or token.get('fdv'), 0)
+        if not token_address or current_price <= 0:
+            return {
+                'ath_available': False,
+                'ath_error': 'missing token address or current price'
+            }
+
+        now = int(time.time())
+        all_highs = []
+        chart_ohlcv = []
+        points = 0
+        used_type = None
+
+        for candle_type, lookback_seconds in [('1H', 180 * 24 * 60 * 60), ('1D', 730 * 24 * 60 * 60)]:
+            data = await self._get_birdeye_json(
+                self.endpoints['birdeye_ohlcv'],
+                params={
+                    'address': token_address,
+                    'type': candle_type,
+                    'time_from': max(0, now - lookback_seconds),
+                    'time_to': now
+                }
+            )
+            if isinstance(data, dict) and data.get('rate_limited'):
+                return {
+                    'ath_available': False,
+                    'ath_error': 'Birdeye API rate limited'
+                }
+
+            rows = ((data or {}).get('data') or {}).get('items') or []
+            normalized = self._normalize_birdeye_ohlcv_rows(rows)
+            highs = [item['high'] for item in normalized if item.get('high', 0) > 0]
+            if not highs:
+                continue
+
+            all_highs.extend(highs)
+            points += len(highs)
+            if not chart_ohlcv:
+                chart_ohlcv = normalized[-120:]
+                used_type = candle_type
+
+        if not all_highs:
+            return {
+                'ath_available': False,
+                'ath_error': 'no Birdeye OHLCV data'
+            }
+
+        ath_price = max(all_highs)
+        drop_from_ath = ((ath_price - current_price) / ath_price * 100) if ath_price > 0 else 0
+        estimated_supply = market_cap / current_price if current_price > 0 and market_cap > 0 else 0
+        ath_market_cap = ath_price * estimated_supply if estimated_supply > 0 else 0
+        chart_closes = [item['close'] for item in chart_ohlcv if item.get('close', 0) > 0]
+        chart_image_url = self._build_quickchart_url(token, chart_closes)
+
+        return {
+            'ath_available': True,
+            'ath_price': ath_price,
+            'ath_market_cap': ath_market_cap,
+            'drop_from_ath': max(drop_from_ath, 0),
+            'ath_timeframe': f'birdeye:{used_type or "mixed"}',
+            'ath_points': points,
+            'chart_ohlcv': chart_ohlcv,
+            'chart_image_url': chart_image_url
+        }
 
     async def fetch_codex_ath_data(self, token: Dict) -> Dict:
         token_address = token.get('address')
@@ -674,6 +805,25 @@ class APIClient:
                 'volume': self._to_float(row[5], 0) if len(row) > 5 else 0,
             })
         return result
+
+    def _normalize_birdeye_ohlcv_rows(self, rows: List[Dict]) -> List[Dict]:
+        result = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            high = self._to_float(row.get('h') or row.get('high'), 0)
+            close = self._to_float(row.get('c') or row.get('close'), 0)
+            if high <= 0 or close <= 0:
+                continue
+            result.append({
+                'time': row.get('unixTime') or row.get('time') or row.get('t') or len(result),
+                'open': self._to_float(row.get('o') or row.get('open'), close),
+                'high': high,
+                'low': self._to_float(row.get('l') or row.get('low'), close),
+                'close': close,
+                'volume': self._to_float(row.get('v') or row.get('volume') or row.get('volumeUsd'), 0),
+            })
+        return sorted(result, key=lambda item: self._to_float(item.get('time'), 0))
 
     def _zip_ohlcv(self, opens, highs, lows, closes, volumes, times) -> List[Dict]:
         size = min(len(opens), len(highs), len(lows), len(closes))

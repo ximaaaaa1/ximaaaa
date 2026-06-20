@@ -6,7 +6,7 @@ Telegram bot for monitoring pump.fun/Solana tokens and detecting revival signals
 
 Revival Detector watches dead or beaten-down pump.fun tokens and looks for signs that they are coming back:
 
-- ATH market cap confirmation through Codex API.
+- ATH market cap confirmation through Birdeye, Codex, or GeckoTerminal fallback.
 - Drop from ATH filter.
 - DexScreener token discovery.
 - DEX paid filtering.
@@ -29,8 +29,9 @@ Edit `.env` and set:
 
 ```env
 TELEGRAM_BOT_TOKEN=your_bot_token
-USE_CODEX_API=true
-CODEX_API_KEY=your_codex_api_key
+USE_BIRDEYE_API=true
+BIRDEYE_API_KEY=your_birdeye_api_key
+USE_CODEX_API=false
 ```
 
 Never commit `.env`. It is ignored by `.gitignore`.
