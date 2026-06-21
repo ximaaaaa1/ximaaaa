@@ -1859,7 +1859,11 @@ class RevivalDetectorBot:
             try:
                 if not token.get('ath_available') and not token.get('ath_error'):
                     token.update(await self.api_client.fetch_ath_data(token))
-                if not token.get('holder_data_available') and not token.get('holder_error'):
+                if (
+                    self.api_client.holder_lookup_limit > 0
+                    and not token.get('holder_data_available')
+                    and not token.get('holder_error')
+                ):
                     token.update(await self.api_client.fetch_holder_risk(address))
             except Exception as exc:
                 logger.warning(f"Failed to enrich visible token {address}: {exc}")
