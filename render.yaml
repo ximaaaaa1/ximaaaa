@@ -15,6 +15,8 @@ services:
         sync: false
       - key: DASHBOARD_TOKEN
         generateValue: true
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
       - key: USE_BIRDEYE_API
         value: true
       - key: USE_CODEX_API
@@ -36,6 +38,6 @@ services:
       - key: API_429_COOLDOWN
         value: 1800
       - key: BIRDEYE_429_COOLDOWN
-        value: 120
-      - key: API_HEALTH_DIGEST_COOLDOWN
         value: 21600
+      - key: API_HEALTH_DIGEST_COOLDOWN
+        value: 43200

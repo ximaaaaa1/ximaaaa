@@ -14,12 +14,13 @@ This project is ready for Render Blueprint deploy.
    - `BIRDEYE_API_KEY`
 7. Deploy.
 
-The service starts both:
+The service starts both in one web process:
 
-- Telegram bot: `main.py`
-- Web dashboard: `dashboard.py`
+- Telegram webhook bot: `render_web.py` + handlers from `main.py`
+- Web dashboard: routes from `dashboard.py`
 
 Render provides `RENDER_EXTERNAL_URL`; `render_start.sh` uses it as `DASHBOARD_URL`, so `/dashboard` opens the hosted HTTPS dashboard.
+`render_web.py` also registers Telegram webhook at `/telegram-webhook/<secret>`, so the hosted bot does not use polling.
 
 ## Free Plan Notes
 
