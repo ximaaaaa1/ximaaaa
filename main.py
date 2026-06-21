@@ -2281,7 +2281,8 @@ def acquire_single_instance_lock() -> bool:
     try:
         fcntl.flock(LOCK_HANDLE, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        logger.error("Another Revival Detector instance is already running. Stop it before starting a new one.")
+        owner = LOCK_FILE.read_text(errors="ignore").strip() if LOCK_FILE.exists() else "unknown"
+        logger.error("Another Revival Detector instance is already running (pid %s). Stop it before starting a new one.", owner or "unknown")
         return False
     LOCK_HANDLE.seek(0)
     LOCK_HANDLE.truncate()
